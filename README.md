@@ -37,6 +37,36 @@ No external database is required — SQLite runs locally and stores data in
 
 ---
 
+## Try it against a local vulnerable app (authorized by design)
+
+Purpose-built vulnerable apps exist so scanners can be tested legally and
+safely. Run one locally with Docker and scan it over the loopback interface —
+nothing leaves your machine:
+
+```bash
+# OWASP Juice Shop (modern SPA + REST API)
+docker run --rm -d --name juice-shop -p 127.0.0.1:3000:3000 bkimminich/juice-shop
+```
+
+Then start Vulnix with loopback scanning enabled and scan the app:
+
+```bash
+ALLOW_INTERNAL_IPS=true npm start
+# In the UI, scan http://127.0.0.1:3000/ and tick "I am authorized to test this target"
+```
+
+On Juice Shop, Vulnix reports (deterministic mode) the error-based **SQL
+injection** in product search, the **SQL-injection authentication bypass** on
+the login endpoint, and the **permissive wildcard CORS** policy.
+
+Other apps published only for scanner testing include
+[Google Firing Range](https://public-firing-range.appspot.com/) and HCL's
+[Altoro Mutual demo](http://demo.testfire.net/). Only scan a remote target when
+its own site states it is published for security testing, or you have written
+permission from its owner.
+
+---
+
 ## Connecting the LLM (optional)
 
 Vulnix works fully **without** any LLM (deterministic mode). The AI layer is a
