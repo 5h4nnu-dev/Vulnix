@@ -298,7 +298,7 @@ async function runSurfaceFuzzing(opts) {
     const discovered = buildSurfaces(reconData || {}, url);
     if (discovered.length === 0) return { tested: 0, surfaces: 0 };
 
-    const maxSurfaces = (config && config.scanner && config.scanner.scanDiscovery && config.scanner.scanDiscovery.maxSurfaces) || 12;
+    const maxSurfaces = opts.maxSurfaces || (config && config.scanner && config.scanner.scanDiscovery && config.scanner.scanDiscovery.maxSurfaces) || 12;
     const selected = discovered
         .slice()
         .sort((a, b) => surfaceScore(b) - surfaceScore(a))

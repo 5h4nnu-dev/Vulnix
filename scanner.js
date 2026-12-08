@@ -188,6 +188,12 @@ function bindBodyTimeout(resp, timer, onError) {
     return resp;
 }
 
+/** True when two URLs share a host (case-insensitive), used to keep session
+ * credentials from leaking off the target during authenticated scans. */
+function sameAuthHost(a, b) {
+    try { return new URL(a).host.toLowerCase() === new URL(b).host.toLowerCase(); } catch { return false; }
+}
+
 async function fetchSafe(url, opts = {}, timeoutMs = 10000) {
     const ctx = scanCtx.getStore();
     let currentUrl = String(url);
@@ -227,7 +233,14 @@ async function fetchSafe(url, opts = {}, timeoutMs = 10000) {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
     try {
-        requestOpts.headers = applyCookies(currentUrl, callerHeaders, ctx?.cookies);
+        // Attach the authenticated-session credentials (cookie / bearer token
+        // captured at login), but only to the target's own host so they can
+        // never leak to a third-party origin reached via a redirect.
+        let outgoingHeaders = callerHeaders;
+        if (ctx && ctx.authHeaders && sameAuthHost(currentUrl, ctx.targetUrl)) {
+            outgoingHeaders = { ...ctx.authHeaders, ...callerHeaders };
+        }
+        requestOpts.headers = applyCookies(currentUrl, outgoingHeaders, ctx?.cookies);
         const resp = await fetch(currentUrl, {
             redirect: 'manual',
             ...requestOpts,
@@ -1515,7 +1528,7 @@ async function checkApiEndpoints(scanId, url, baselineTime, reconData, opts = {}
         return;
     }
 
-    const maxEndpoints = config.scanner.scanDiscovery.maxEndpoints;
+    const maxEndpoints = opts.maxEndpoints || config.scanner.scanDiscovery.maxEndpoints;
     const rootHash = reconData.base ? reconData.base.bodyHash : null;
     const rootStatus = reconData.base ? reconData.base.status : null;
     let baseOrigin = url;
@@ -2402,6 +2415,22 @@ async function runDeterministic(scanId, url, options, completed) {
 
     await Promise.all([httpPromise, filePromise, ratePromise]);
 
+    // Phase 4b: token / session-integrity and request-forgery checks. Cheap
+    // (1-2 requests each); stored-XSS submits marker data to discovered forms
+    // and re-reads the page, so it is opt-in via checkStoredXss.
+    if (options.checkJwt !== false && !scanBudgetExhausted()) {
+        await checkJwt(scanId, url, options);
+        completed.push('jwt_analysis');
+    }
+    if (options.checkCsrf !== false && !scanBudgetExhausted()) {
+        await checkCsrf(scanId, url, options);
+        completed.push('csrf_analysis');
+    }
+    if (options.checkStoredXss && !scanBudgetExhausted()) {
+        await checkStoredXss(scanId, url, options);
+        completed.push('stored_xss');
+    }
+
     // Phase 5: type-appropriate fuzzing of every discovered input surface
     // (parameterised links, forms, API paths). Placed last on purpose so it can
     // only consume leftover request budget — the checks above behave exactly as
@@ -2418,6 +2447,7 @@ async function runDeterministic(scanId, url, options, completed) {
             ssrf: (u, payloads, o) => checkSsrf(scanId, u, payloads, o),
         };
         const surfaceSummary = await surfaces.runSurfaceFuzzing({
+            maxSurfaces: options.maxSurfaces,
             scanId, url, baselineTime, reconData, ai,
             deps: {
                 fetchSafe, addEvent, simpleHash, isSoft404, config,
@@ -2535,6 +2565,95 @@ async function finalizeScan(scanId, completed, options, url, status = 'completed
     console.log(`[scan:${scanId}] completed — ${vulnerabilities.length} vulns (+${hardening.length} hardening), risk ${score}/100 (${level})`);
 }
 
+// ── Authenticated scanning ───────────────────────────────────────────────────
+// Carry a logged-in session through the whole scan so pages behind a login can
+// be reached. Credentials are supplied by the operator (never guessed) as a raw
+// cookie / headers, or an auto-login that posts credentials and captures the
+// resulting session cookie and/or bearer token.
+
+/** Read a dotted path (e.g. "authentication.token") from a parsed object. */
+function readJsonPath(obj, path) {
+    return String(path || '').split('.').filter(Boolean).reduce((acc, key) => (acc == null ? acc : acc[key]), obj);
+}
+
+/**
+ * Perform an auto-login and return the credentials to attach to later requests.
+ * Runs inside the scan context, so the login request is scope-checked and the
+ * session cookie it sets is captured into the shared jar automatically.
+ * @returns {Promise<{ ok: boolean, headers: object, reason?: string }>}
+ */
+async function performLogin(login) {
+    const headers = {};
+    if (!login || !login.url || !login.fields || typeof login.fields !== 'object') {
+        return { ok: false, headers, reason: 'login url and fields are required' };
+    }
+    const encoding = login.contentType === 'form' ? 'form' : 'json';
+    const body = encoding === 'form'
+        ? new URLSearchParams(login.fields).toString()
+        : JSON.stringify(login.fields);
+    const contentType = encoding === 'form' ? 'application/x-www-form-urlencoded' : 'application/json';
+    const resp = await fetchSafe(login.url, {
+        method: login.method || 'POST',
+        redirect: 'manual',
+        headers: { 'Content-Type': contentType, 'User-Agent': UA },
+        body,
+    }, 10000);
+    if (!resp) return { ok: false, headers, reason: 'login request failed or was out of scope' };
+    let text = '';
+    try { text = await resp.text(); } catch { /* ignore */ }
+
+    // A bearer token returned in the JSON body (e.g. Juice Shop's
+    // authentication.token) is attached as an Authorization header.
+    if (login.tokenJsonPath) {
+        let token = null;
+        try { token = readJsonPath(JSON.parse(text), login.tokenJsonPath); } catch { /* not JSON */ }
+        if (token) headers[login.tokenHeader || 'Authorization'] = `${login.tokenScheme || 'Bearer'} ${token}`.trim();
+    }
+    // The session cookie (if any) is already captured in ctx.cookies by
+    // fetchSafe's captureCookies. Success = we got a token, a cookie, or a
+    // non-refused status.
+    const ctx = scanCtx.getStore();
+    const gotCookie = !!(ctx && ctx.cookies && ctx.cookies.size > 0);
+    const gotToken = Object.keys(headers).length > 0;
+    const accepted = resp.status < 400;
+    if (!gotToken && !gotCookie && !accepted) {
+        return { ok: false, headers, reason: `login refused (HTTP ${resp.status})` };
+    }
+    return { ok: true, headers, reason: `token=${gotToken}, cookie=${gotCookie}, status=${resp.status}` };
+}
+
+/**
+ * Establish the authenticated session for a scan from options.auth:
+ *   { cookie, headers, login:{ url, fields, contentType, tokenJsonPath, ... } }
+ * Populates ctx.authHeaders / ctx.cookies. Emits a status event.
+ */
+async function setupAuthSession(scanId, auth) {
+    const ctx = scanCtx.getStore();
+    if (!ctx || !auth || typeof auth !== 'object') return;
+    if (typeof auth.cookie === 'string' && auth.cookie.trim()) {
+        ctx.authHeaders.Cookie = auth.cookie.trim();
+    }
+    if (auth.headers && typeof auth.headers === 'object' && !Array.isArray(auth.headers)) {
+        for (const [k, v] of Object.entries(auth.headers)) {
+            if (typeof v === 'string') ctx.authHeaders[k] = v;
+        }
+    }
+    if (auth.login && typeof auth.login === 'object') {
+        const result = await performLogin(auth.login);
+        if (result.ok) {
+            Object.assign(ctx.authHeaders, result.headers);
+            addEvent(scanId, 'initialization', 'info', 'Authenticated Session Established',
+                `Logged in via ${auth.login.url} — scanning as an authenticated user (${result.reason}).`, {});
+        } else {
+            addEvent(scanId, 'initialization', 'warning', 'Login Failed',
+                `Auto-login did not establish a session: ${result.reason}. Scanning unauthenticated.`, { severity: 'info' });
+        }
+    } else if (Object.keys(ctx.authHeaders).length > 0) {
+        addEvent(scanId, 'initialization', 'info', 'Authenticated Session Provided',
+            'Using operator-supplied session credentials for this scan.', {});
+    }
+}
+
 async function runScan(scanId, url, options = {}) {
     const completed = [];
     const mode = options.mode || 'deterministic';
@@ -2547,6 +2666,7 @@ async function runScan(scanId, url, options = {}) {
         targetUrl: url,
         requestCount: 0,
         cookies: new Map(),
+        authHeaders: {},
         requestFailures: 0,
         maxRequests: options.maxRequests ?? config.scanner.maxRequests,
         deadline: Date.now() + (options.maxSeconds ?? config.scanner.maxSeconds) * 1000,
@@ -2554,6 +2674,15 @@ async function runScan(scanId, url, options = {}) {
         budgetExhausted: false,
         cancelled: false,
     };
+
+    // Thorough mode widens coverage: more endpoints/surfaces and a larger
+    // request/time budget. Explicit per-scan overrides still win.
+    if (options.intensity === 'thorough') {
+        if (options.maxRequests == null) ctx.maxRequests = config.scanner.maxRequests * 2;
+        if (options.maxSeconds == null) ctx.deadline = Date.now() + config.scanner.maxSeconds * 2 * 1000;
+        options.maxEndpoints = options.maxEndpoints ?? config.scanner.scanDiscovery.maxEndpoints * 3;
+        options.maxSurfaces = options.maxSurfaces ?? config.scanner.scanDiscovery.maxSurfaces * 2;
+    }
 
     recordedFindings.set(scanId, new Set());
 
@@ -2566,6 +2695,8 @@ async function runScan(scanId, url, options = {}) {
                 await finalizeScan(scanId, completed, options, url, 'cancelled');
                 return;
             }
+
+            if (options.auth) await setupAuthSession(scanId, options.auth);
 
             const useAgent = (mode === 'agent' || mode === 'hybrid') && config.llm.enabled;
 
@@ -2638,6 +2769,198 @@ async function runScan(scanId, url, options = {}) {
     }
 }
 
+// ── JWT weakness analysis ─────────────────────────────────────────────────────
+const crypto = require('node:crypto');
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g;
+const JWT_WEAK_SECRETS = ['secret', 'password', '123456', 'changeme', 'jwt', 'admin',
+    'your-256-bit-secret', 'secretkey', 'key', 'token', 'qwerty', 'test'];
+
+function b64urlJson(part) {
+    try { return JSON.parse(Buffer.from(part.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')); }
+    catch { return null; }
+}
+
+/**
+ * Analyse a JWT for the classic server-side auth weaknesses. Returns a finding
+ * object (or null). Pure function — no I/O — so it is easy to unit-test.
+ */
+function analyzeJwt(token) {
+    const parts = String(token || '').split('.');
+    if (parts.length < 2) return null;
+    const header = b64urlJson(parts[0]);
+    const payload = b64urlJson(parts[1]);
+    if (!header || !payload) return null;
+    const alg = String(header.alg || '').toUpperCase();
+
+    if (alg === 'NONE') {
+        return { severity: 'critical', cvss: 9.1, kind: 'jwt_none',
+            title: 'JWT Signature Not Verified (alg: none)',
+            detail: 'The token header sets alg="none", so the server accepts unsigned tokens — an attacker can forge any identity.' };
+    }
+    if (alg.startsWith('HS') && parts.length === 3) {
+        const signingInput = `${parts[0]}.${parts[1]}`;
+        const hash = { HS256: 'sha256', HS384: 'sha384', HS512: 'sha512' }[alg];
+        if (hash) {
+            for (const secret of JWT_WEAK_SECRETS) {
+                const sig = crypto.createHmac(hash, secret).update(signingInput).digest('base64')
+                    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+                if (sig === parts[2]) {
+                    return { severity: 'critical', cvss: 9.1, kind: 'jwt_weak_secret',
+                        title: 'JWT Signed With a Weak/Guessable Secret',
+                        detail: `The HMAC secret is a common value ("${secret}"), so an attacker can mint valid tokens for any user.` };
+                }
+            }
+        }
+    }
+    if (payload.exp === undefined) {
+        return { severity: 'low', cvss: 3.1, kind: 'jwt_no_exp',
+            title: 'JWT Without an Expiry Claim',
+            detail: 'The token has no "exp" claim, so a stolen token is valid indefinitely.' };
+    }
+    return null;
+}
+
+/** Collect JWT strings from a body + response headers (Set-Cookie, Authorization). */
+function collectJwts(body, headers) {
+    const found = new Set();
+    for (const m of String(body || '').matchAll(JWT_RE)) found.add(m[0]);
+    try {
+        const cookie = headers && headers.get && headers.get('set-cookie');
+        if (cookie) for (const m of String(cookie).matchAll(JWT_RE)) found.add(m[0]);
+    } catch { /* ignore */ }
+    return [...found];
+}
+
+async function checkJwt(scanId, url, opts = {}) {
+    const ctx = scanCtx.getStore();
+    const tokens = new Set();
+    // Tokens from the authenticated session, if any.
+    if (ctx && ctx.authHeaders) {
+        for (const v of Object.values(ctx.authHeaders)) {
+            for (const m of String(v).matchAll(JWT_RE)) tokens.add(m[0]);
+        }
+    }
+    // Tokens echoed in the landing page / its headers.
+    const resp = await fetchSafe(url, { headers: { 'User-Agent': UA } });
+    if (resp) {
+        let body = '';
+        try { body = await resp.text(); } catch { /* ignore */ }
+        for (const t of collectJwts(body, resp.headers)) tokens.add(t);
+    }
+    const reported = new Set();
+    for (const token of tokens) {
+        const finding = analyzeJwt(token);
+        if (!finding || reported.has(finding.kind)) continue;
+        reported.add(finding.kind);
+        addVuln(scanId, {
+            type: 'jwt_weakness', severity: finding.severity,
+            title: finding.title,
+            description: finding.detail,
+            affectedEndpoint: url,
+            payload: `${token.slice(0, 24)}…`,
+            evidence: `JWT header/payload analysis: ${finding.kind}.`,
+            aiExplanation: 'JSON Web Tokens must be signed with a strong secret/key and carry an expiry; otherwise they can be forged or replayed.',
+            exploitation: 'An attacker forges or replays tokens to authenticate as any user.',
+            remediation: 'Use a strong signing key, reject alg=none, pin the expected algorithm, and set a short exp.',
+            cvssScore: finding.cvss,
+            kind: finding.severity === 'low' ? 'hardening' : undefined,
+            confidence: 0.9,
+        });
+    }
+}
+
+// ── CSRF (missing anti-CSRF protection on state-changing forms) ───────────────
+const CSRF_TOKEN_RE = /(?:csrf|xsrf|_token|authenticity_token|nonce|__requestverificationtoken|anticsrf)/i;
+
+async function checkCsrf(scanId, url, opts = {}) {
+    const resp = await fetchSafe(url, { headers: { 'User-Agent': UA } });
+    if (!resp) return;
+    let body = '';
+    try { body = await resp.text(); } catch { /* ignore */ }
+    let forms = [];
+    try { forms = surfaces.parseHtml(body, url).forms || []; } catch { /* ignore */ }
+    const sameSite = /set-cookie/i.test('') ? '' : (() => { try { return resp.headers.get('set-cookie') || ''; } catch { return ''; } })();
+    const cookieProtected = /samesite\s*=\s*(?:strict|lax)/i.test(sameSite);
+
+    for (const form of forms) {
+        const method = String(form.method || 'get').toLowerCase();
+        if (method !== 'post') continue; // only state-changing forms
+        const fieldNames = [...(form.params || []), ...Object.keys(form.values || {})];
+        const hasToken = fieldNames.some((n) => CSRF_TOKEN_RE.test(n));
+        if (hasToken || cookieProtected) continue;
+        addVuln(scanId, {
+            type: 'csrf', severity: 'medium',
+            title: 'Form Without CSRF Protection',
+            description: `The POST form at "${form.path || url}" has no anti-CSRF token field and no SameSite-protected session cookie, so a third-party site could submit it on a logged-in victim's behalf.`,
+            affectedEndpoint: new URL(form.path || form.url || url, url).toString(),
+            payload: `fields: ${fieldNames.slice(0, 8).join(', ') || '(none)'}`,
+            evidence: 'POST form with no CSRF token field; session cookie is not SameSite=Strict/Lax.',
+            aiExplanation: 'Without a per-request CSRF token or a SameSite cookie, a cross-site request can perform state-changing actions using the victim\'s session.',
+            exploitation: 'An attacker auto-submits this form from a malicious page to act as the victim.',
+            remediation: 'Add a per-session CSRF token to state-changing forms and/or set SameSite=Lax/Strict on the session cookie.',
+            cvssScore: 6.5,
+            kind: 'hardening',
+            confidence: 0.6,
+        });
+        return; // one representative finding per page is enough
+    }
+}
+
+// ── Stored / persistent XSS (best-effort, form-based) ─────────────────────────
+async function checkStoredXss(scanId, url, opts = {}) {
+    const resp = await fetchSafe(url, { headers: { 'User-Agent': UA } });
+    if (!resp) return;
+    let body = '';
+    try { body = await resp.text(); } catch { /* ignore */ }
+    let forms = [];
+    try { forms = surfaces.parseHtml(body, url).forms || []; } catch { /* ignore */ }
+    for (const form of forms) {
+        if (scanCancelled() || scanBudgetExhausted()) return;
+        const method = String(form.method || 'get').toLowerCase();
+        const fields = [...(form.params || [])].filter(Boolean);
+        if (fields.length === 0) continue;
+        const marker = `vulnixSX${Math.random().toString(36).slice(2, 8)}`;
+        const probe = `"><${marker}>`;
+        const payloadFields = {};
+        for (const f of fields) payloadFields[f] = probe;
+        const action = new URL(form.path || form.url || url, url).toString();
+        const req = method === 'post'
+            ? { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA }, body: new URLSearchParams(payloadFields).toString() }
+            : null;
+        if (req) { if (!(await fetchSafe(action, req))) continue; }
+        else {
+            const u = new URL(action);
+            for (const [k, v] of Object.entries(payloadFields)) u.searchParams.set(k, v);
+            if (!(await fetchSafe(u.toString(), { headers: { 'User-Agent': UA } }))) continue;
+        }
+        // Re-fetch the page the form lives on and the submission target; the
+        // marker rendered UNescaped means the stored value is reflected as HTML.
+        for (const viewUrl of new Set([url, action])) {
+            if (scanBudgetExhausted()) return;
+            const view = await fetchSafe(viewUrl, { headers: { 'User-Agent': UA } });
+            if (!view) continue;
+            let viewBody = '';
+            try { viewBody = await view.text(); } catch { /* ignore */ }
+            if (viewBody.includes(`<${marker}>`)) {
+                addVuln(scanId, {
+                    type: 'xss', severity: 'high',
+                    title: 'Stored / Persistent XSS',
+                    description: `Input submitted to "${form.path || action}" is stored and later rendered unescaped on ${viewUrl}, so an injected marker appears as raw HTML.`,
+                    affectedEndpoint: action,
+                    payload: probe,
+                    evidence: `Marker <${marker}> was returned unescaped after submission (stored XSS).`,
+                    aiExplanation: 'Stored XSS persists an attacker payload server-side; it executes for every user who views the page.',
+                    exploitation: 'An attacker stores a script that runs in every visitor\'s browser (session theft, defacement, worming).',
+                    remediation: 'Contextually output-encode stored values on render and validate input on write.',
+                    cvssScore: 8.0,
+                    confidence: 0.9,
+                });
+                return;
+            }
+        }
+    }
+}
+
 module.exports = {
     runScan,
     runDeterministic,
@@ -2659,6 +2982,11 @@ module.exports = {
     checkOpenRedirect,
     checkSensitiveFiles,
     checkHttpMethods,
+    performLogin,
+    checkJwt,
+    analyzeJwt,
+    checkCsrf,
+    checkStoredXss,
     checkAuthBypass,
     checkRateLimit,
     checkTechnologyFingerprint,
