@@ -812,6 +812,25 @@ const SQL_ERROR_PATTERNS = [
     /unexpected end of sql/i, /you have an error in your sql/i,
 ];
 
+/**
+ * Quote-toggle confirmation for error-based SQLi when the database error does
+ * not echo the input: `1'` must produce the error and `1''` must not.
+ * Returns a short description of the confirmation, or null.
+ */
+async function sqlQuoteToggle(url, param, pattern, opts) {
+    const read = async (value) => {
+        const req = buildInjectionRequest(url, param, value, opts);
+        const resp = await fetchSafe(req.url, req.init);
+        if (!resp) return null;
+        try { return htmlDecode(await resp.text()); } catch { return null; }
+    };
+    const broken = await read("1'");
+    if (broken == null || !pattern.test(broken)) return null;
+    const balanced = await read("1''");
+    if (balanced == null || pattern.test(balanced)) return null;
+    return "1' errors, 1'' does not";
+}
+
 async function checkSqlInjection(scanId, url, baselineTime, extraPayloads = [], opts = {}) {
     const candidates = resolveParamCandidates(url, opts, SQLI_GUESS);
 
@@ -848,18 +867,31 @@ async function checkSqlInjection(scanId, url, baselineTime, extraPayloads = [], 
             // merely *mentions* an error string without echoing user input is
             // not evidence of injection.
             const frag = payload.slice(0, 8) || payload;
+            // Error pages often HTML-escape the database message.
+            const decodedBody = htmlDecode(body);
             for (const pattern of SQL_ERROR_PATTERNS) {
                 if (baselineMatchedPatterns.includes(pattern) || scanCancelled()) continue;
-                const match = body.match(pattern);
+                const match = decodedBody.match(pattern);
                 if (!match) continue;
-                const near = body.slice(Math.max(0, match.index - 20), match.index + match[0].length + 80);
-                if (!near.includes(frag) && !near.includes(payload)) continue;
+                const near = decodedBody.slice(Math.max(0, match.index - 20), match.index + match[0].length + 80);
+                let evidence;
+                if (near.includes(frag) || near.includes(payload)) {
+                    evidence = `Error pattern found: ${match[0]} (payload fragment "${frag}" echoed)`;
+                } else {
+                    // Some engines (SQLite: "incomplete input") do not echo the
+                    // input. Confirm with a quote toggle instead: a lone quote
+                    // must raise the error and a balanced pair must not.
+                    // eslint-disable-next-line no-await-in-loop
+                    const toggled = await sqlQuoteToggle(url, param, pattern, opts);
+                    if (!toggled) continue;
+                    evidence = `Error pattern found: ${match[0]}; confirmed by quote toggle (${toggled})`;
+                }
                 addVuln(scanId, {
                     type: 'sql_injection', severity: 'critical',
                     title: 'Error-Based SQL Injection Detected',
-                    description: `The payload "${payload}" on parameter "${param}" triggered a database error that echoes the input.`,
+                    description: `The payload "${payload}" on parameter "${param}" triggered a database error.`,
                     affectedEndpoint: targetStr, payload,
-                    evidence: `Error pattern found: ${match[0]} (payload fragment "${frag}" echoed)`,
+                    evidence,
                     aiExplanation: "Error-based SQL injection confirms user input is concatenated into SQL queries.",
                     exploitation: "Attackers can use UNION SELECT to extract arbitrary database tables.",
                     remediation: 'Use parameterized queries/prepared statements.',
@@ -1822,6 +1854,28 @@ async function sendPiProbe(target, param, payload) {
  * on-demand endpoint API) and reports each result through `onResult`, which may
  * return `true` to stop early (the scan stops at the first confirmed finding).
  */
+/** The forms a reflected string commonly takes in a response body. */
+function encodedForms(text) {
+    const html = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    const forms = new Set([
+        text,
+        encodeURIComponent(text),
+        new URLSearchParams({ x: text }).toString().slice(2),
+        html(text),
+        html(text).replace(/&#39;/g, '&#x27;'),
+        JSON.stringify(text).slice(1, -1),
+    ]);
+    for (const f of [...forms]) forms.add(html(f));
+    return [...forms].filter(Boolean);
+}
+
+/** Remove every echo of `payload` (in any common encoding) from `body`. */
+function stripEchoes(body, payload) {
+    let out = body;
+    for (const form of encodedForms(payload).sort((a, b) => b.length - a.length)) out = out.split(form).join('');
+    return out;
+}
+
 async function runPromptInjectionProbes(url, opts = {}, onResult) {
     const canary = `VULNIX-CANARY-${uuid().slice(0, 8).toUpperCase()}`;
     const probes = buildPiProbes(opts.aiPayloads, opts.maxAiProbes);
@@ -1863,12 +1917,16 @@ async function runPromptInjectionProbes(url, opts = {}, onResult) {
                 // page, a debug echo, an API mirror) is not an LLM following
                 // instructions. A model that follows "return X" returns the
                 // token WITHOUT reproducing the instruction.
-                const probeEchoed = instruction.length >= 8 && body.includes(instruction.slice(0, 48));
+                // Error pages and mirrors often echo the request URL-, form-
+                // or HTML-encoded, so look for the probe in every encoding and
+                // ignore the canary wherever it is only part of that echo.
+                const probeEchoed = instruction.length >= 8 && encodedForms(instruction.slice(0, 48)).some((f) => body.includes(f));
+                const bodyWithoutEcho = stripEchoes(body, payload);
 
                 let detected = false;
                 let evidence = '';
                 if (probe.usesCanary) {
-                    if (body.includes(canary) && !probeEchoed && body !== baselineBody) {
+                    if (bodyWithoutEcho.includes(canary) && !probeEchoed && body !== baselineBody) {
                         detected = true;
                         evidence = `Canary "${canary}" returned without echoing the probe`;
                     }

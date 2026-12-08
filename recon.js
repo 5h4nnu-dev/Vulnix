@@ -244,6 +244,8 @@ function scoreEndpoint(pathname) {
     if (/(?:search|query|login|register|signin|signup|authenticate|logout|feedback|reviews?|basket|checkout|orders?|addresses?|complaints?|recycle|tracking|payments?|wallets?|products?|users?)/.test(p)) s += 2;
     if (/(?:import|export|admin|config|debug|metrics|health|whoami|save|change|reset|continue|image-captcha|memories|rewards?|web3|country|deluxe|chat|repeat)/.test(p)) s -= 1;
     if (p.endsWith('/')) s -= 1;
+    // Login endpoints carry the auth-bypass probe; keep them in the probed set.
+    if (/(?:login|signin|authenticate)/.test(p) && !/logout/.test(p)) s += 2;
     return s;
 }
 
@@ -363,7 +365,9 @@ async function discoverEndpoints(baseUrl, body, fetchFn = global.fetch, opts = {
 
     const endpoints = Array.from(map.entries())
         .map(([path, info]) => ({ path, params: Array.from(info.params), source: info.source }))
-        .sort((a, b) => scoreEndpoint(b.path) - scoreEndpoint(a.path));
+        // Endpoints with known parameters are the most injectable surfaces;
+        // rank them ahead of parameterless (often client-side) routes.
+        .sort((a, b) => (scoreEndpoint(b.path) + (b.params.length ? 3 : 0)) - (scoreEndpoint(a.path) + (a.params.length ? 3 : 0)));
 
     return { endpoints, scripts, links: parsed.links, forms: parsed.forms };
 }
