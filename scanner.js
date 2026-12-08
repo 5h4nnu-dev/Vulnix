@@ -78,8 +78,9 @@ const CMDI_OUTPUT_SIGNATURES = [
 ];
 
 const TRAVERSAL_SIGNATURES = [
-    /root:x:0:0:/,
-    /daemon:x:1:1:/,
+    // Linux uses `x` as the password placeholder; macOS/BSD use `*`.
+    /\broot:[^:\s]{0,2}:0:0:/,
+    /\bdaemon:[^:\s]{0,2}:1:1:/,
     /\[fonts\]/i,
     /for 16-bit app support/i,
 ];
@@ -224,6 +225,7 @@ async function fetchSafe(url, opts = {}, timeoutMs = 10000) {
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
     try {
         requestOpts.headers = applyCookies(currentUrl, callerHeaders, ctx?.cookies);
         const resp = await fetch(currentUrl, {
@@ -1165,6 +1167,59 @@ async function checkSensitiveFiles(scanId, url, baseline, opts = {}) {
     }
 }
 
+/**
+ * TRACE request over node:http(s), since fetch() rejects the method. Applies
+ * the scan context's scope, cancellation and request budget like fetchSafe.
+ * Resolves to { status, headers, text() } or null.
+ */
+async function traceRequestSafe(url, headers = {}, timeoutMs = 10000) {
+    const ctx = scanCtx.getStore();
+    if (ctx) {
+        const scope = await checkResolvedScope(url, ctx.targetUrl);
+        if (!scope.allowed) { ctx.scopeBlocked = (ctx.scopeBlocked || 0) + 1; return null; }
+        if (typeof ctx.isCancelled === 'function' && ctx.isCancelled()) { ctx.cancelled = true; return null; }
+        if ((ctx.deadline && Date.now() > ctx.deadline) ||
+            (ctx.maxRequests != null && ctx.requestCount >= ctx.maxRequests)) {
+            ctx.budgetExhausted = true;
+            return null;
+        }
+        ctx.requestCount += 1;
+        if (ctx.deadline) timeoutMs = Math.max(1, Math.min(timeoutMs, ctx.deadline - Date.now()));
+    }
+    let parsed;
+    try { parsed = new URL(url); } catch { return null; }
+    const transport = parsed.protocol === 'https:' ? require('node:https') : require('node:http');
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (value, failed) => {
+            if (settled) return;
+            settled = true;
+            if (failed && ctx) ctx.requestFailures = (ctx.requestFailures || 0) + 1;
+            resolve(value);
+        };
+        const req = transport.request(parsed, { method: 'TRACE', headers: applyCookies(url, { ...headers }, ctx?.cookies) }, (res) => {
+            const chunks = [];
+            let size = 0;
+            res.on('data', (chunk) => {
+                if (size < 65536) chunks.push(chunk);
+                size += chunk.length;
+            });
+            res.on('end', () => {
+                const body = Buffer.concat(chunks).toString('utf8');
+                finish({
+                    status: res.statusCode,
+                    headers: { get: (name) => res.headers[String(name).toLowerCase()] ?? null },
+                    text: async () => body,
+                }, false);
+            });
+            res.on('error', () => finish(null, true));
+        });
+        req.setTimeout(timeoutMs, () => { req.destroy(); finish(null, true); });
+        req.on('error', () => finish(null, true));
+        req.end();
+    });
+}
+
 async function checkHttpMethods(scanId, url, opts = {}) {
     // Non-destructive verbs by default. PUT/DELETE/PATCH can modify or destroy
     // target state, so they are only probed when explicitly enabled (mirrors
@@ -1174,7 +1229,12 @@ async function checkHttpMethods(scanId, url, opts = {}) {
 
     for (const method of methods) {
         if (scanCancelled()) return;
-        const resp = await fetchSafe(url, { method, headers: { 'User-Agent': UA } });
+        // Node's fetch (undici) refuses TRACE outright, which used to count
+        // as a failed request and mark every scan incomplete. Send it over
+        // node:http instead, under the same scope and budget checks.
+        const resp = method === 'TRACE'
+            ? await traceRequestSafe(url, { 'User-Agent': UA })
+            : await fetchSafe(url, { method, headers: { 'User-Agent': UA } });
         if (!resp) continue;
 
         if (method === 'TRACE' && resp.status === 200) {
@@ -2123,11 +2183,17 @@ async function runDeterministic(scanId, url, options, completed) {
     if (options.useAi && config.llm.enabled) {
         addEvent(scanId, 'ai_payloads', 'info', 'Generating AI Payloads',
             'The model is writing endpoint-specific payloads', {});
+        // Model latency is not target traffic: give the time spent waiting on
+        // the LLM back to the scan's wall-clock budget, otherwise a slow local
+        // model consumes SCAN_MAX_SECONDS before any probe is sent.
+        const aiStartedAt = Date.now();
         try {
             ai = await generateAiPayloads(scanId, url, baseline, reconData);
         } catch (err) {
             addEvent(scanId, 'ai_payloads', 'error', 'AI Payload Generation Failed', String(err.message || err), {});
         }
+        const scanContext = scanCtx.getStore();
+        if (scanContext && scanContext.deadline) scanContext.deadline += Date.now() - aiStartedAt;
     }
 
     // Phase 1: Headers always; CORS only on dynamic pages (a static asset host
@@ -2387,12 +2453,14 @@ async function runScan(scanId, url, options = {}) {
                 // fixed checks when the model stops early or misses a surface.
                 const baselineOptions = mode === 'agent' ? { ...options, useAi: false } : options;
                 await runDeterministic(scanId, url, baselineOptions, completed);
+                // The request cap is shared across both phases. Time is not:
+                // SCAN_MAX_SECONDS bounds the deterministic engine and
+                // AGENT_MAX_SECONDS bounds the agent (see .env.example).
                 const remainingRequests = Math.max(0, ctx.maxRequests - ctx.requestCount);
-                const remainingSeconds = Math.max(0, Math.floor((ctx.deadline - Date.now()) / 1000));
-                if (scanBudgetExhausted() || remainingRequests === 0 || remainingSeconds === 0) {
+                if (remainingRequests === 0) {
                     agentCoverageComplete = false;
                     addEvent(scanId, 'agent', 'warning', 'Agent Probes Skipped',
-                        'The deterministic phase used the shared request or time budget; adaptive agent probes were not started. Treat coverage as incomplete.', { severity: 'info' });
+                        'The deterministic phase used the shared request budget; adaptive agent probes were not started. Treat coverage as incomplete.', { severity: 'info' });
                 } else {
                     addEvent(scanId, 'agent', 'info', 'Starting Autonomous Agent',
                         `Mode: ${mode}. The model will add adaptive probes within the remaining shared scan budget.`, {});
@@ -2400,7 +2468,7 @@ async function runScan(scanId, url, options = {}) {
                         useAi: true,
                         baselineTime: undefined,
                         maxRequests: Math.min(config.agent.maxRequests, remainingRequests),
-                        maxSeconds: Math.min(config.agent.maxSeconds, remainingSeconds),
+                        maxSeconds: config.agent.maxSeconds,
                     }, {
                     addEvent,
                     addVuln,

@@ -115,4 +115,31 @@ describe('agent loop', () => {
         expect(result.stopped).toBe('finished');
         expect(tools.execute).not.toHaveBeenCalled();
     });
+    it('keeps the conversation (system prompt + history) between steps', async () => {
+        const seen = [];
+        client.chatJson.mockImplementation(async (messages) => {
+            seen.push(messages.map((m) => m.role));
+            return seen.length === 1
+                ? { data: { thought: 'look', action: 'crawl', args: { path: '/' } } }
+                : { data: { thought: 'done', action: 'finish', args: { summary: 'ok' } } };
+        });
+        await runAgent('scan-7', 'http://localhost:5000', { maxSteps: 5 }, {
+            addEvent: () => {}, addVuln: () => {}, updateProgress: () => {}, recordStep: () => {},
+        });
+        // Second turn must still carry the system prompt and the first exchange.
+        expect(seen[1][0]).toBe('system');
+        expect(seen[1].length).toBe(4);
+        client.chatJson.mockReset();
+    });
+
+    it('resolves relative endpoints against the target before executing', async () => {
+        client.chatJson
+            .mockResolvedValueOnce({ data: { thought: 't', action: 'test_parameter', args: { endpoint: '/search', param: 'q', vuln_type: 'xss' } } })
+            .mockResolvedValueOnce({ data: { thought: 'done', action: 'finish', args: { summary: 'done' } } });
+        await runAgent('scan-8', 'http://localhost:5000', { maxSteps: 5 }, {
+            addEvent: () => {}, addVuln: () => {}, updateProgress: () => {}, recordStep: () => {},
+        });
+        expect(tools.execute).toHaveBeenCalledWith('test_parameter',
+            expect.objectContaining({ endpoint: 'http://localhost:5000/search' }), expect.anything());
+    });
 });

@@ -172,6 +172,11 @@ describe('scanner new active checks', () => {
     });
 
     it('probePromptInjectionEndpoint returns results without persisting anything', async () => {
+        // The on-demand probe runs inside a scan context whose scope check
+        // resolves the hostname; `target.test` is reserved and never resolves,
+        // so stub DNS with a public address.
+        const dns = require('node:dns/promises');
+        const lookup = jest.spyOn(dns, 'lookup').mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
         global.fetch = jest.fn(async (url) => {
             const u = new URL(url);
             const m = (u.searchParams.get('prompt') || '').match(/VULNIX-[A-Z0-9-]+/);
@@ -190,6 +195,7 @@ describe('scanner new active checks', () => {
             .map((c) => c[0])
             .filter((o) => o && (o.type === 'prompt_injection' || o.technique !== undefined));
         expect(persisted).toHaveLength(0);
+        lookup.mockRestore();
     });
 
     it('classifies and targets prompt-injection probes correctly', () => {

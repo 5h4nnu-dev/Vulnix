@@ -395,9 +395,9 @@ async function crawlEndpoints(baseUrl, startBody, fetchFn = global.fetch, opts =
     let scripts = 0;
     while (queue.length > 0 && visited.size <= maxVisited) {
         const item = queue.shift();
-        // `maxDepth: 1` means fetch pages linked directly from the root. The
-        // former >= check skipped every queued page at the default depth.
-        if (!item || item.depth > maxDepth) continue;
+        // `maxDepth: 1` means the target page only (no extra fetches); each
+        // additional level follows one more same-origin link hop.
+        if (!item || item.depth >= maxDepth) continue;
         try {
             const resp = await fetchFn(item.url, { method: 'GET', headers: { 'User-Agent': UA } }, 10000);
             if (!resp) continue;

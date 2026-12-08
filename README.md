@@ -17,6 +17,8 @@ prompt-injection attempts hidden in target responses, and exports professional
 
 ## Quick Start
 
+Requires Node.js 20.18 or later (22 LTS or newer recommended).
+
 ```bash
 npm install
 npm start

@@ -187,7 +187,7 @@ function buildSurfaces(reconData, baseUrl) {
     for (const form of (reconData.forms || [])) {
         const u = resolve(form.url || form.path);
         if (!u || STATIC_ASSET_RE.test(u.pathname)) continue;
-        addSurface({ url: u.toString(), path: u.pathname, method: (form.method || 'get').toLowerCase(), params: [...(form.params || [])], probeParams: [...(form.probeParams || [])], formFields: { ...(form.values || {}) }, kind: 'form' });
+        addSurface({ url: u.toString(), path: u.pathname, method: (form.method || 'get').toLowerCase(), params: [...(form.params || [])], probeParams: [...(Array.isArray(form.probeParams) ? form.probeParams : (form.params || []))], formFields: { ...(form.values || {}) }, kind: 'form' });
     }
 
     return surfaces;
@@ -234,6 +234,14 @@ function surfaceProbeUrl(surface) {
     return u.toString();
 }
 
+/** Form fields for a POST surface: real form values, '1' for any other input. */
+function surfaceFormFields(surface) {
+    const fields = {};
+    for (const p of (surface.params || [])) fields[p] = '1';
+    for (const p of (surface.probeParams || [])) fields[p] = '1';
+    return { ...fields, ...(surface.formFields || {}) };
+}
+
 /**
  * Build the benign baseline request for a surface. GET surfaces carry their
  * parameters in the query; POST surfaces send them as a urlencoded body (their
@@ -243,10 +251,7 @@ function surfaceProbeUrl(surface) {
 function surfaceBaseRequest(surface, ua) {
     const method = (surface.method || 'get').toLowerCase();
     if (method === 'post') {
-        const fields = { ...(surface.formFields || {}) };
-        if (Object.keys(fields).length === 0) {
-            for (const p of (surface.probeParams || surface.params || [])) fields[p] = '1';
-        }
+        const fields = surfaceFormFields(surface);
         return {
             url: surface.url,
             init: {
@@ -374,9 +379,7 @@ async function runSurfaceFuzzing(opts) {
 
         const inject = {
             method,
-            formFields: method === 'post'
-                ? { ...(surface.formFields || {}) }
-                : undefined,
+            formFields: method === 'post' ? surfaceFormFields(surface) : undefined,
             headers: method === 'post' ? surface.requestHeaders : undefined,
             paramCandidates: probeParams,
         };
