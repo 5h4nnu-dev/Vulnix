@@ -6,3 +6,6 @@ secureprobe.db
 .env
 .DS_Store
 coverage/
+
+# Test coverage output
+coverage/
