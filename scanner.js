@@ -198,6 +198,10 @@ async function fetchSafe(url, opts = {}, timeoutMs = 10000) {
     const ctx = scanCtx.getStore();
     let currentUrl = String(url);
     const requestOpts = { ...opts };
+    // freshSession: do not attach the per-scan cookie jar, so the server's
+    // own Set-Cookie behaviour can be observed as a brand-new client sees it.
+    const freshSession = requestOpts.freshSession === true;
+    delete requestOpts.freshSession;
     const callerHeaders = { ...(requestOpts.headers || {}) };
     const maxRedirects = requestOpts.redirect === 'manual' ? 0 : 5;
     for (let hop = 0; hop <= maxRedirects; hop++) {
@@ -240,7 +244,7 @@ async function fetchSafe(url, opts = {}, timeoutMs = 10000) {
         if (ctx && ctx.authHeaders && sameAuthHost(currentUrl, ctx.targetUrl)) {
             outgoingHeaders = { ...ctx.authHeaders, ...callerHeaders };
         }
-        requestOpts.headers = applyCookies(currentUrl, outgoingHeaders, ctx?.cookies);
+        requestOpts.headers = applyCookies(currentUrl, outgoingHeaders, freshSession ? null : ctx?.cookies);
         const resp = await fetch(currentUrl, {
             redirect: 'manual',
             ...requestOpts,
@@ -597,6 +601,32 @@ function checkCspValue(csp) {
     return findings;
 }
 
+// Verbose error / information-disclosure signatures: framework error pages,
+// stack traces and database errors that leak internal details (users, paths,
+// SQL, versions). Each entry has a label used in the finding evidence.
+const INFO_DISCLOSURE_SIGNATURES = [
+    { label: 'ASP.NET detailed error page', re: /Server Error in '.*?' Application|Runtime Error|\[\w.]+Exception:/ },
+    { label: '.NET stack trace', re: /Stack Trace:\s*<|at [\w.]+\.[\w.]+\([^)]*\)\s+in\s+[A-Za-z]:\\/ },
+    { label: 'SQL Server error (DB login/username leak)', re: /Login failed for user '[^']*'|Microsoft OLE DB Provider for SQL Server|System\.Data\.SqlClient\.SqlException|Incorrect syntax near/ },
+    { label: 'MySQL error', re: /You have an error in your SQL syntax|mysql_fetch_|supplied argument is not a valid MySQL/i },
+    { label: 'Oracle error', re: /\bORA-\d{5}\b|Oracle error|PLS-\d{5}/ },
+    { label: 'PostgreSQL error', re: /PostgreSQL.*?ERROR|PG::\w*Error|pg_query\(\)/ },
+    { label: 'PHP error with source path', re: /(?:Fatal error|Warning|Notice|Parse error):.*? in (?:\/[^\s<]+|[A-Za-z]:\\[^\s<]+) on line \d+/i },
+    { label: 'Java/JSP stack trace', re: /javax?\.servlet\.|java\.lang\.[A-Za-z.]+Exception|at (?:org|com|java)\.[\w.]+\([\w.]+:\d+\)/ },
+    { label: 'Python traceback', re: /Traceback \(most recent call last\):/ },
+    { label: 'Server filesystem path disclosure', re: /\b[A-Za-z]:\\(?:inetpub|wwwroot|Windows|Users)\\|\/(?:var\/www|usr\/local|home\/\w+)\/[\w\/.-]+\.(?:php|asp|aspx|jsp|py|rb)\b/ },
+];
+
+/** Return the labels of every info-disclosure signature present in a body. */
+function scanBodyForDisclosure(body) {
+    if (!body || typeof body !== 'string') return [];
+    const hits = [];
+    for (const sig of INFO_DISCLOSURE_SIGNATURES) {
+        if (sig.re.test(body)) hits.push(sig.label);
+    }
+    return hits;
+}
+
 async function checkSecurityHeaders(scanId, url, opts = {}) {
     const resp = await fetchSafe(url, { method: 'GET', headers: { 'User-Agent': UA } });
     if (!resp) {
@@ -605,6 +635,8 @@ async function checkSecurityHeaders(scanId, url, opts = {}) {
     }
 
     const rHeadersStr = headersToString(resp.headers);
+    let body = '';
+    try { body = await resp.text(); } catch { /* ignore */ }
 
     const checks = [
         {
@@ -738,9 +770,68 @@ async function checkSecurityHeaders(scanId, url, opts = {}) {
         });
     }
 
-    const setCookies = resp.headers.getSetCookie?.() || [];
-    const rawSetCookie = resp.headers.get('set-cookie');
-    const cookieList = setCookies.length > 0 ? setCookies : (rawSetCookie ? [rawSetCookie] : []);
+    // Framework version headers (common on IIS / ASP.NET and some generators).
+    const versionHeaders = [
+        { header: 'x-aspnet-version', label: 'ASP.NET' },
+        { header: 'x-aspnetmvc-version', label: 'ASP.NET MVC' },
+        { header: 'x-generator', label: 'generator' },
+        { header: 'x-drupal-cache', label: 'Drupal' },
+    ];
+    for (const vh of versionHeaders) {
+        const value = resp.headers.get(vh.header);
+        if (!value) continue;
+        addVuln(scanId, {
+            type: 'info_disclosure', severity: 'low',
+            title: `Framework Version Header Detected (${vh.header})`,
+            description: `The ${vh.header} header "${value}" reveals the ${vh.label} version in use.`,
+            affectedEndpoint: url,
+            evidence: `${vh.header}: ${value}`,
+            aiExplanation: `Exposing the exact ${vh.label} version lets attackers look up version-specific CVEs and default misconfigurations.`,
+            exploitation: 'Attackers map the disclosed version to known exploits for that exact release.',
+            remediation: `Suppress the ${vh.header} header (e.g. on IIS remove it via web.config <httpProtocol><customHeaders>, or enigma/URLScan).`,
+            cvssScore: 2.1,
+            kind: 'hardening', confidence: 0.9,
+        });
+    }
+
+    // Verbose error / information disclosure in the response body.
+    const disclosures = scanBodyForDisclosure(body);
+    if (disclosures.length > 0) {
+        const snippetSrc = body.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+        addVuln(scanId, {
+            type: 'info_disclosure', severity: 'medium',
+            title: 'Verbose Error / Information Disclosure',
+            description: `The response leaks internal detail via ${disclosures.join('; ')}. Verbose errors can expose database users, SQL, file paths, stack traces and framework internals.`,
+            affectedEndpoint: url,
+            evidence: `Detected: ${disclosures.join('; ')}. Excerpt: ${snippetSrc.slice(0, 220)}`,
+            aiExplanation: 'Detailed error pages and stack traces hand attackers a map of the backend — database account names, query structure, server file paths and exact framework versions.',
+            exploitation: 'Attackers use leaked SQL/paths/usernames to refine injection and traversal attacks and to fingerprint the stack.',
+            remediation: 'Return generic error pages to clients and log details server-side (ASP.NET: <customErrors mode="RemoteOnly">; PHP: display_errors=Off; frameworks: production/debug=false).',
+            cvssScore: 5.3,
+            kind: 'hardening', confidence: 0.9,
+        });
+    }
+
+    let setCookies = resp.headers.getSetCookie?.() || [];
+    let rawSetCookie = resp.headers.get('set-cookie');
+    let cookieList = setCookies.length > 0 ? setCookies : (rawSetCookie ? [rawSetCookie] : []);
+    // The per-scan cookie jar can mask a session cookie: once an earlier request
+    // captured it, the server stops re-sending Set-Cookie, so a later header
+    // check sees none. Re-probe without the jar so the insecure-cookie check
+    // still sees the server's own flags (only when a cookie was captured here).
+    if (cookieList.length === 0) {
+        const ctxNow = scanCtx.getStore();
+        let originHadCookie = false;
+        try { originHadCookie = !!(ctxNow && ctxNow.cookies && ctxNow.cookies.get(new URL(url).origin)); } catch { /* ignore */ }
+        if (originHadCookie) {
+            const fresh = await fetchSafe(url, { method: 'GET', headers: { 'User-Agent': UA }, freshSession: true });
+            if (fresh) {
+                const fc = fresh.headers.getSetCookie?.() || [];
+                const fraw = fresh.headers.get('set-cookie');
+                cookieList = fc.length > 0 ? fc : (fraw ? [fraw] : []);
+            }
+        }
+    }
 
     for (const cookie of cookieList) {
         const name = cookie.split('=')[0]?.trim() || 'unknown';
@@ -2976,6 +3067,7 @@ module.exports = {
     computeRiskScore,
     checkCspValue,
     checkSecurityHeaders,
+    scanBodyForDisclosure,
     checkCors,
     checkSqlInjection,
     checkXss,
