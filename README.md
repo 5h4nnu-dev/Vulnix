@@ -420,6 +420,22 @@ skipped, and whether the request/time budget was exhausted.
 
 ---
 
+## Dependency advisories
+
+`npm audit` reports a few moderate advisories in the **`css-what`** package,
+pulled in transitively by `cheerio` (the HTML parser): `cheerio -> css-select
+-> css-what`. These are ReDoS / stack-exhaustion issues triggered by parsing
+**attacker-controlled CSS selector strings**.
+
+They are **not reachable in Vulnix**: every CSS selector passed to `cheerio` is
+a hardcoded string literal in this project's own source (`recon.js`,
+`surfaces.js`) — a scanned target never controls a selector. The only patched
+`css-what` (8.1.0+) is ESM-only and would break `require()` on the supported
+Node range (>= 20.18), so it is intentionally **not** force-upgraded. Production
+runtime dependencies are otherwise clean.
+
+---
+
 ## Disclaimer
 
 **Only scan URLs you own or have explicit, written permission to test.**
