@@ -189,4 +189,5 @@ module.exports = {
     validateAction,
     ALLOWED_METHODS,
     DESTRUCTIVE_METHODS,
+    TESTABLE_TYPES,
 };

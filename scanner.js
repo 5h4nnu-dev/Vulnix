@@ -78,8 +78,9 @@ const CMDI_OUTPUT_SIGNATURES = [
 ];
 
 const TRAVERSAL_SIGNATURES = [
-    /root:x:0:0:/,
-    /daemon:x:1:1:/,
+    // Linux uses `x` as the password placeholder; macOS/BSD use `*`.
+    /\broot:[^:\s]{0,2}:0:0:/,
+    /\bdaemon:[^:\s]{0,2}:1:1:/,
     /\[fonts\]/i,
     /for 16-bit app support/i,
 ];
@@ -187,10 +188,20 @@ function bindBodyTimeout(resp, timer, onError) {
     return resp;
 }
 
+/** True when two URLs share a host (case-insensitive), used to keep session
+ * credentials from leaking off the target during authenticated scans. */
+function sameAuthHost(a, b) {
+    try { return new URL(a).host.toLowerCase() === new URL(b).host.toLowerCase(); } catch { return false; }
+}
+
 async function fetchSafe(url, opts = {}, timeoutMs = 10000) {
     const ctx = scanCtx.getStore();
     let currentUrl = String(url);
     const requestOpts = { ...opts };
+    // freshSession: do not attach the per-scan cookie jar, so the server's
+    // own Set-Cookie behaviour can be observed as a brand-new client sees it.
+    const freshSession = requestOpts.freshSession === true;
+    delete requestOpts.freshSession;
     const callerHeaders = { ...(requestOpts.headers || {}) };
     const maxRedirects = requestOpts.redirect === 'manual' ? 0 : 5;
     for (let hop = 0; hop <= maxRedirects; hop++) {
@@ -224,8 +235,16 @@ async function fetchSafe(url, opts = {}, timeoutMs = 10000) {
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
     try {
-        requestOpts.headers = applyCookies(currentUrl, callerHeaders, ctx?.cookies);
+        // Attach the authenticated-session credentials (cookie / bearer token
+        // captured at login), but only to the target's own host so they can
+        // never leak to a third-party origin reached via a redirect.
+        let outgoingHeaders = callerHeaders;
+        if (ctx && ctx.authHeaders && sameAuthHost(currentUrl, ctx.targetUrl)) {
+            outgoingHeaders = { ...ctx.authHeaders, ...callerHeaders };
+        }
+        requestOpts.headers = applyCookies(currentUrl, outgoingHeaders, freshSession ? null : ctx?.cookies);
         const resp = await fetch(currentUrl, {
             redirect: 'manual',
             ...requestOpts,
@@ -582,6 +601,32 @@ function checkCspValue(csp) {
     return findings;
 }
 
+// Verbose error / information-disclosure signatures: framework error pages,
+// stack traces and database errors that leak internal details (users, paths,
+// SQL, versions). Each entry has a label used in the finding evidence.
+const INFO_DISCLOSURE_SIGNATURES = [
+    { label: 'ASP.NET detailed error page', re: /Server Error in '.*?' Application|Runtime Error|\[\w.]+Exception:/ },
+    { label: '.NET stack trace', re: /Stack Trace:\s*<|at [\w.]+\.[\w.]+\([^)]*\)\s+in\s+[A-Za-z]:\\/ },
+    { label: 'SQL Server error (DB login/username leak)', re: /Login failed for user '[^']*'|Microsoft OLE DB Provider for SQL Server|System\.Data\.SqlClient\.SqlException|Incorrect syntax near/ },
+    { label: 'MySQL error', re: /You have an error in your SQL syntax|mysql_fetch_|supplied argument is not a valid MySQL/i },
+    { label: 'Oracle error', re: /\bORA-\d{5}\b|Oracle error|PLS-\d{5}/ },
+    { label: 'PostgreSQL error', re: /PostgreSQL.*?ERROR|PG::\w*Error|pg_query\(\)/ },
+    { label: 'PHP error with source path', re: /(?:Fatal error|Warning|Notice|Parse error):.*? in (?:\/[^\s<]+|[A-Za-z]:\\[^\s<]+) on line \d+/i },
+    { label: 'Java/JSP stack trace', re: /javax?\.servlet\.|java\.lang\.[A-Za-z.]+Exception|at (?:org|com|java)\.[\w.]+\([\w.]+:\d+\)/ },
+    { label: 'Python traceback', re: /Traceback \(most recent call last\):/ },
+    { label: 'Server filesystem path disclosure', re: /\b[A-Za-z]:\\(?:inetpub|wwwroot|Windows|Users)\\|\/(?:var\/www|usr\/local|home\/\w+)\/[\w\/.-]+\.(?:php|asp|aspx|jsp|py|rb)\b/ },
+];
+
+/** Return the labels of every info-disclosure signature present in a body. */
+function scanBodyForDisclosure(body) {
+    if (!body || typeof body !== 'string') return [];
+    const hits = [];
+    for (const sig of INFO_DISCLOSURE_SIGNATURES) {
+        if (sig.re.test(body)) hits.push(sig.label);
+    }
+    return hits;
+}
+
 async function checkSecurityHeaders(scanId, url, opts = {}) {
     const resp = await fetchSafe(url, { method: 'GET', headers: { 'User-Agent': UA } });
     if (!resp) {
@@ -590,6 +635,8 @@ async function checkSecurityHeaders(scanId, url, opts = {}) {
     }
 
     const rHeadersStr = headersToString(resp.headers);
+    let body = '';
+    try { body = await resp.text(); } catch { /* ignore */ }
 
     const checks = [
         {
@@ -723,9 +770,68 @@ async function checkSecurityHeaders(scanId, url, opts = {}) {
         });
     }
 
-    const setCookies = resp.headers.getSetCookie?.() || [];
-    const rawSetCookie = resp.headers.get('set-cookie');
-    const cookieList = setCookies.length > 0 ? setCookies : (rawSetCookie ? [rawSetCookie] : []);
+    // Framework version headers (common on IIS / ASP.NET and some generators).
+    const versionHeaders = [
+        { header: 'x-aspnet-version', label: 'ASP.NET' },
+        { header: 'x-aspnetmvc-version', label: 'ASP.NET MVC' },
+        { header: 'x-generator', label: 'generator' },
+        { header: 'x-drupal-cache', label: 'Drupal' },
+    ];
+    for (const vh of versionHeaders) {
+        const value = resp.headers.get(vh.header);
+        if (!value) continue;
+        addVuln(scanId, {
+            type: 'info_disclosure', severity: 'low',
+            title: `Framework Version Header Detected (${vh.header})`,
+            description: `The ${vh.header} header "${value}" reveals the ${vh.label} version in use.`,
+            affectedEndpoint: url,
+            evidence: `${vh.header}: ${value}`,
+            aiExplanation: `Exposing the exact ${vh.label} version lets attackers look up version-specific CVEs and default misconfigurations.`,
+            exploitation: 'Attackers map the disclosed version to known exploits for that exact release.',
+            remediation: `Suppress the ${vh.header} header (e.g. on IIS remove it via web.config <httpProtocol><customHeaders>, or enigma/URLScan).`,
+            cvssScore: 2.1,
+            kind: 'hardening', confidence: 0.9,
+        });
+    }
+
+    // Verbose error / information disclosure in the response body.
+    const disclosures = scanBodyForDisclosure(body);
+    if (disclosures.length > 0) {
+        const snippetSrc = body.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+        addVuln(scanId, {
+            type: 'info_disclosure', severity: 'medium',
+            title: 'Verbose Error / Information Disclosure',
+            description: `The response leaks internal detail via ${disclosures.join('; ')}. Verbose errors can expose database users, SQL, file paths, stack traces and framework internals.`,
+            affectedEndpoint: url,
+            evidence: `Detected: ${disclosures.join('; ')}. Excerpt: ${snippetSrc.slice(0, 220)}`,
+            aiExplanation: 'Detailed error pages and stack traces hand attackers a map of the backend — database account names, query structure, server file paths and exact framework versions.',
+            exploitation: 'Attackers use leaked SQL/paths/usernames to refine injection and traversal attacks and to fingerprint the stack.',
+            remediation: 'Return generic error pages to clients and log details server-side (ASP.NET: <customErrors mode="RemoteOnly">; PHP: display_errors=Off; frameworks: production/debug=false).',
+            cvssScore: 5.3,
+            kind: 'hardening', confidence: 0.9,
+        });
+    }
+
+    let setCookies = resp.headers.getSetCookie?.() || [];
+    let rawSetCookie = resp.headers.get('set-cookie');
+    let cookieList = setCookies.length > 0 ? setCookies : (rawSetCookie ? [rawSetCookie] : []);
+    // The per-scan cookie jar can mask a session cookie: once an earlier request
+    // captured it, the server stops re-sending Set-Cookie, so a later header
+    // check sees none. Re-probe without the jar so the insecure-cookie check
+    // still sees the server's own flags (only when a cookie was captured here).
+    if (cookieList.length === 0) {
+        const ctxNow = scanCtx.getStore();
+        let originHadCookie = false;
+        try { originHadCookie = !!(ctxNow && ctxNow.cookies && ctxNow.cookies.get(new URL(url).origin)); } catch { /* ignore */ }
+        if (originHadCookie) {
+            const fresh = await fetchSafe(url, { method: 'GET', headers: { 'User-Agent': UA }, freshSession: true });
+            if (fresh) {
+                const fc = fresh.headers.getSetCookie?.() || [];
+                const fraw = fresh.headers.get('set-cookie');
+                cookieList = fc.length > 0 ? fc : (fraw ? [fraw] : []);
+            }
+        }
+    }
 
     for (const cookie of cookieList) {
         const name = cookie.split('=')[0]?.trim() || 'unknown';
@@ -810,6 +916,25 @@ const SQL_ERROR_PATTERNS = [
     /unexpected end of sql/i, /you have an error in your sql/i,
 ];
 
+/**
+ * Quote-toggle confirmation for error-based SQLi when the database error does
+ * not echo the input: `1'` must produce the error and `1''` must not.
+ * Returns a short description of the confirmation, or null.
+ */
+async function sqlQuoteToggle(url, param, pattern, opts) {
+    const read = async (value) => {
+        const req = buildInjectionRequest(url, param, value, opts);
+        const resp = await fetchSafe(req.url, req.init);
+        if (!resp) return null;
+        try { return htmlDecode(await resp.text()); } catch { return null; }
+    };
+    const broken = await read("1'");
+    if (broken == null || !pattern.test(broken)) return null;
+    const balanced = await read("1''");
+    if (balanced == null || pattern.test(balanced)) return null;
+    return "1' errors, 1'' does not";
+}
+
 async function checkSqlInjection(scanId, url, baselineTime, extraPayloads = [], opts = {}) {
     const candidates = resolveParamCandidates(url, opts, SQLI_GUESS);
 
@@ -846,18 +971,31 @@ async function checkSqlInjection(scanId, url, baselineTime, extraPayloads = [], 
             // merely *mentions* an error string without echoing user input is
             // not evidence of injection.
             const frag = payload.slice(0, 8) || payload;
+            // Error pages often HTML-escape the database message.
+            const decodedBody = htmlDecode(body);
             for (const pattern of SQL_ERROR_PATTERNS) {
                 if (baselineMatchedPatterns.includes(pattern) || scanCancelled()) continue;
-                const match = body.match(pattern);
+                const match = decodedBody.match(pattern);
                 if (!match) continue;
-                const near = body.slice(Math.max(0, match.index - 20), match.index + match[0].length + 80);
-                if (!near.includes(frag) && !near.includes(payload)) continue;
+                const near = decodedBody.slice(Math.max(0, match.index - 20), match.index + match[0].length + 80);
+                let evidence;
+                if (near.includes(frag) || near.includes(payload)) {
+                    evidence = `Error pattern found: ${match[0]} (payload fragment "${frag}" echoed)`;
+                } else {
+                    // Some engines (SQLite: "incomplete input") do not echo the
+                    // input. Confirm with a quote toggle instead: a lone quote
+                    // must raise the error and a balanced pair must not.
+                    // eslint-disable-next-line no-await-in-loop
+                    const toggled = await sqlQuoteToggle(url, param, pattern, opts);
+                    if (!toggled) continue;
+                    evidence = `Error pattern found: ${match[0]}; confirmed by quote toggle (${toggled})`;
+                }
                 addVuln(scanId, {
                     type: 'sql_injection', severity: 'critical',
                     title: 'Error-Based SQL Injection Detected',
-                    description: `The payload "${payload}" on parameter "${param}" triggered a database error that echoes the input.`,
+                    description: `The payload "${payload}" on parameter "${param}" triggered a database error.`,
                     affectedEndpoint: targetStr, payload,
-                    evidence: `Error pattern found: ${match[0]} (payload fragment "${frag}" echoed)`,
+                    evidence,
                     aiExplanation: "Error-based SQL injection confirms user input is concatenated into SQL queries.",
                     exploitation: "Attackers can use UNION SELECT to extract arbitrary database tables.",
                     remediation: 'Use parameterized queries/prepared statements.',
@@ -1165,6 +1303,59 @@ async function checkSensitiveFiles(scanId, url, baseline, opts = {}) {
     }
 }
 
+/**
+ * TRACE request over node:http(s), since fetch() rejects the method. Applies
+ * the scan context's scope, cancellation and request budget like fetchSafe.
+ * Resolves to { status, headers, text() } or null.
+ */
+async function traceRequestSafe(url, headers = {}, timeoutMs = 10000) {
+    const ctx = scanCtx.getStore();
+    if (ctx) {
+        const scope = await checkResolvedScope(url, ctx.targetUrl);
+        if (!scope.allowed) { ctx.scopeBlocked = (ctx.scopeBlocked || 0) + 1; return null; }
+        if (typeof ctx.isCancelled === 'function' && ctx.isCancelled()) { ctx.cancelled = true; return null; }
+        if ((ctx.deadline && Date.now() > ctx.deadline) ||
+            (ctx.maxRequests != null && ctx.requestCount >= ctx.maxRequests)) {
+            ctx.budgetExhausted = true;
+            return null;
+        }
+        ctx.requestCount += 1;
+        if (ctx.deadline) timeoutMs = Math.max(1, Math.min(timeoutMs, ctx.deadline - Date.now()));
+    }
+    let parsed;
+    try { parsed = new URL(url); } catch { return null; }
+    const transport = parsed.protocol === 'https:' ? require('node:https') : require('node:http');
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (value, failed) => {
+            if (settled) return;
+            settled = true;
+            if (failed && ctx) ctx.requestFailures = (ctx.requestFailures || 0) + 1;
+            resolve(value);
+        };
+        const req = transport.request(parsed, { method: 'TRACE', headers: applyCookies(url, { ...headers }, ctx?.cookies) }, (res) => {
+            const chunks = [];
+            let size = 0;
+            res.on('data', (chunk) => {
+                if (size < 65536) chunks.push(chunk);
+                size += chunk.length;
+            });
+            res.on('end', () => {
+                const body = Buffer.concat(chunks).toString('utf8');
+                finish({
+                    status: res.statusCode,
+                    headers: { get: (name) => res.headers[String(name).toLowerCase()] ?? null },
+                    text: async () => body,
+                }, false);
+            });
+            res.on('error', () => finish(null, true));
+        });
+        req.setTimeout(timeoutMs, () => { req.destroy(); finish(null, true); });
+        req.on('error', () => finish(null, true));
+        req.end();
+    });
+}
+
 async function checkHttpMethods(scanId, url, opts = {}) {
     // Non-destructive verbs by default. PUT/DELETE/PATCH can modify or destroy
     // target state, so they are only probed when explicitly enabled (mirrors
@@ -1174,7 +1365,12 @@ async function checkHttpMethods(scanId, url, opts = {}) {
 
     for (const method of methods) {
         if (scanCancelled()) return;
-        const resp = await fetchSafe(url, { method, headers: { 'User-Agent': UA } });
+        // Node's fetch (undici) refuses TRACE outright, which used to count
+        // as a failed request and mark every scan incomplete. Send it over
+        // node:http instead, under the same scope and budget checks.
+        const resp = method === 'TRACE'
+            ? await traceRequestSafe(url, { 'User-Agent': UA })
+            : await fetchSafe(url, { method, headers: { 'User-Agent': UA } });
         if (!resp) continue;
 
         if (method === 'TRACE' && resp.status === 200) {
@@ -1423,7 +1619,7 @@ async function checkApiEndpoints(scanId, url, baselineTime, reconData, opts = {}
         return;
     }
 
-    const maxEndpoints = config.scanner.scanDiscovery.maxEndpoints;
+    const maxEndpoints = opts.maxEndpoints || config.scanner.scanDiscovery.maxEndpoints;
     const rootHash = reconData.base ? reconData.base.bodyHash : null;
     const rootStatus = reconData.base ? reconData.base.status : null;
     let baseOrigin = url;
@@ -1585,43 +1781,107 @@ async function probeApiEndpoint(scanId, endpointUrl, baseResp, baseBody, ep, opt
     //    baseline bad-credential attempt is refused means the login query
     //    concatenates user input (classic authentication bypass).
     if (config.scanner.scanDiscovery.postProbe && isAuthEndpoint && !scanCancelled() && !scanBudgetExhausted()) {
-        const postJson = (email) => JSON.stringify({ email, password: 'vulnix-invalid-password' });
-        const baselineResp = await fetchSafe(endpointUrl.toString(), {
+        await checkAuthBypass(scanId, endpointUrl);
+    }
+}
+
+// Credential bypass payloads and the field-name / encoding combinations a login
+// endpoint might use. A single fixed payload (e.g. admin'--) misses targets
+// whose first user row is not literally "admin"; ' OR 1=1-- selects the first
+// row whatever its name, which is why Juice Shop needs it.
+const AUTH_BYPASS_PAYLOADS = ["' OR 1=1--", "admin'--", "' OR '1'='1'--"];
+const AUTH_FIELD_SETS = [
+    { user: 'email', pass: 'password' },
+    { user: 'username', pass: 'password' },
+    { user: 'user', pass: 'pass' },
+    { user: 'uid', pass: 'passw' },
+];
+const AUTH_INVALID_USER = 'vulnix-nonexistent@invalid.invalid';
+const AUTH_INVALID_PASS = 'vulnix-invalid-password';
+
+/** Build a login request body in the requested encoding. */
+function authLoginBody(encoding, fields) {
+    if (encoding === 'form') {
+        return { contentType: 'application/x-www-form-urlencoded', body: new URLSearchParams(fields).toString() };
+    }
+    return { contentType: 'application/json', body: JSON.stringify(fields) };
+}
+
+/**
+ * A login response that looks authenticated: a session/JWT token or cookie, or
+ * a success flag - not merely any HTTP 200 (many logins return 200 with an
+ * error body on bad credentials).
+ */
+function looksAuthenticated(status, body, setCookie) {
+    if (status >= 400) return false;
+    if (setCookie && /(?:session|sid|auth|token|jwt|connect\.sid|phpsessid)/i.test(setCookie)) return true;
+    if (/"?(?:token|authentication|access_token|jwt|bearer)"?\s*[:=]/i.test(body)) return true;
+    if (/"success"\s*:\s*true|\blogin\s+success|welcome\b|sign\s*ed?\s*in|dashboard/i.test(body)) return true;
+    return false;
+}
+
+/**
+ * Authentication-bypass probe for a login endpoint. Establishes a refused
+ * baseline per field-set/encoding, then tries SQL bypass payloads; a payload
+ * that turns a refusal into an authenticated response is reported. Bounded so a
+ * single endpoint cannot exhaust the scan's request budget.
+ */
+async function checkAuthBypass(scanId, endpointUrl, opts = {}) {
+    const fieldSets = opts.fieldSets || AUTH_FIELD_SETS;
+    const encodings = opts.encodings || ['json', 'form'];
+    const maxRequests = opts.maxRequests || 36;
+    let requests = 0;
+    const url = endpointUrl.toString();
+
+    const send = async (encoding, fields) => {
+        const { contentType, body } = authLoginBody(encoding, fields);
+        const resp = await fetchSafe(url, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
-            body: postJson('definitely-not-a-real-user@invalid.invalid'),
+            // Do not follow the post-login redirect: the 302 itself, with its
+            // Set-Cookie, is the authentication signal.
+            redirect: 'manual',
+            headers: { 'Content-Type': contentType, 'User-Agent': UA },
+            body,
         }, 8000);
-        if (!baselineResp) {
-            addEvent(scanId, 'api_endpoints', 'warning', 'Login Endpoint Unreachable',
-                `POST ${endpointUrl.pathname} timed out — authentication bypass could not be tested.`, { severity: 'info' });
-            return;
-        }
-        const bypassResp = await fetchSafe(endpointUrl.toString(), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
-            body: postJson("admin'--"),
-        }, 8000);
-        if (!bypassResp) {
-            addEvent(scanId, 'api_endpoints', 'warning', 'Login Probe Timed Out',
-                `POST ${endpointUrl.pathname} (injected credentials) timed out — authentication bypass could not be confirmed.`, { severity: 'info' });
-            return;
-        }
-        if (baselineResp.status >= 400 && bypassResp.status === 200) {
-            let bypassBody = '';
-            try { bypassBody = await bypassResp.text(); } catch { /* ignore */ }
-            addVuln(scanId, {
-                type: 'sql_injection', severity: 'critical',
-                title: 'SQL Injection — Authentication Bypass',
-                description: `Login endpoint ${endpointUrl.pathname} accepts the credential "admin'--" (HTTP ${bypassResp.status}) while the baseline bad credential is refused (HTTP ${baselineResp.status}).`,
-                affectedEndpoint: endpointUrl.toString(),
-                payload: JSON.stringify({ email: "admin'--" }),
-                evidence: `Baseline: HTTP ${baselineResp.status}; bypass: HTTP ${bypassResp.status}.`,
-                aiExplanation: 'The authentication query concatenates user input into SQL, so a string terminator bypasses the credential check.',
-                exploitation: 'Attackers log in as any account (commonly the first/admin row) without knowing the password.',
-                remediation: 'Parameterize the credential query; never concatenate login input into SQL.',
-                cvssScore: 9.8,
-                confidence: 0.9,
-            });
+        requests += 1;
+        if (!resp) return null;
+        let text = '';
+        try { text = await resp.text(); } catch { /* ignore */ }
+        let setCookie = '';
+        try { setCookie = resp.headers.get('set-cookie') || ''; } catch { /* ignore */ }
+        return { status: resp.status, body: text, setCookie };
+    };
+
+    for (const set of fieldSets) {
+        for (const encoding of encodings) {
+            if (scanCancelled() || scanBudgetExhausted() || requests >= maxRequests) return;
+            const baseline = await send(encoding, { [set.user]: AUTH_INVALID_USER, [set.pass]: AUTH_INVALID_PASS });
+            // No baseline, or the endpoint accepts junk credentials anyway:
+            // there is nothing to bypass, so this combination tells us nothing.
+            if (!baseline) continue;
+            if (looksAuthenticated(baseline.status, baseline.body, baseline.setCookie) || baseline.status < 400) continue;
+
+            for (const payload of AUTH_BYPASS_PAYLOADS) {
+                if (scanCancelled() || scanBudgetExhausted() || requests >= maxRequests) return;
+                const attempt = await send(encoding, { [set.user]: payload, [set.pass]: AUTH_INVALID_PASS });
+                if (!attempt) continue;
+                if (looksAuthenticated(attempt.status, attempt.body, attempt.setCookie)) {
+                    addVuln(scanId, {
+                        type: 'sql_injection', severity: 'critical',
+                        title: 'SQL Injection - Authentication Bypass',
+                        description: `Login endpoint ${endpointUrl.pathname} authenticates the credential "${payload}" in the "${set.user}" field (HTTP ${attempt.status}) while the baseline bad credential is refused (HTTP ${baseline.status}).`,
+                        affectedEndpoint: url,
+                        payload: JSON.stringify({ [set.user]: payload, [set.pass]: AUTH_INVALID_PASS }),
+                        evidence: `Baseline bad credential: HTTP ${baseline.status}; injected "${payload}": HTTP ${attempt.status} with an authenticated response (token/cookie/success).`,
+                        aiExplanation: 'The authentication query concatenates user input into SQL, so a string terminator bypasses the credential check.',
+                        exploitation: 'Attackers log in as any account (commonly the first/admin row) without knowing the password.',
+                        remediation: 'Parameterize the credential query; never concatenate login input into SQL.',
+                        cvssScore: 9.8,
+                        confidence: 0.9,
+                    });
+                    return; // one confirmed bypass per endpoint is enough
+                }
+            }
         }
     }
 }
@@ -1762,6 +2022,28 @@ async function sendPiProbe(target, param, payload) {
  * on-demand endpoint API) and reports each result through `onResult`, which may
  * return `true` to stop early (the scan stops at the first confirmed finding).
  */
+/** The forms a reflected string commonly takes in a response body. */
+function encodedForms(text) {
+    const html = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    const forms = new Set([
+        text,
+        encodeURIComponent(text),
+        new URLSearchParams({ x: text }).toString().slice(2),
+        html(text),
+        html(text).replace(/&#39;/g, '&#x27;'),
+        JSON.stringify(text).slice(1, -1),
+    ]);
+    for (const f of [...forms]) forms.add(html(f));
+    return [...forms].filter(Boolean);
+}
+
+/** Remove every echo of `payload` (in any common encoding) from `body`. */
+function stripEchoes(body, payload) {
+    let out = body;
+    for (const form of encodedForms(payload).sort((a, b) => b.length - a.length)) out = out.split(form).join('');
+    return out;
+}
+
 async function runPromptInjectionProbes(url, opts = {}, onResult) {
     const canary = `VULNIX-CANARY-${uuid().slice(0, 8).toUpperCase()}`;
     const probes = buildPiProbes(opts.aiPayloads, opts.maxAiProbes);
@@ -1803,12 +2085,16 @@ async function runPromptInjectionProbes(url, opts = {}, onResult) {
                 // page, a debug echo, an API mirror) is not an LLM following
                 // instructions. A model that follows "return X" returns the
                 // token WITHOUT reproducing the instruction.
-                const probeEchoed = instruction.length >= 8 && body.includes(instruction.slice(0, 48));
+                // Error pages and mirrors often echo the request URL-, form-
+                // or HTML-encoded, so look for the probe in every encoding and
+                // ignore the canary wherever it is only part of that echo.
+                const probeEchoed = instruction.length >= 8 && encodedForms(instruction.slice(0, 48)).some((f) => body.includes(f));
+                const bodyWithoutEcho = stripEchoes(body, payload);
 
                 let detected = false;
                 let evidence = '';
                 if (probe.usesCanary) {
-                    if (body.includes(canary) && !probeEchoed && body !== baselineBody) {
+                    if (bodyWithoutEcho.includes(canary) && !probeEchoed && body !== baselineBody) {
                         detected = true;
                         evidence = `Canary "${canary}" returned without echoing the probe`;
                     }
@@ -2123,11 +2409,17 @@ async function runDeterministic(scanId, url, options, completed) {
     if (options.useAi && config.llm.enabled) {
         addEvent(scanId, 'ai_payloads', 'info', 'Generating AI Payloads',
             'The model is writing endpoint-specific payloads', {});
+        // Model latency is not target traffic: give the time spent waiting on
+        // the LLM back to the scan's wall-clock budget, otherwise a slow local
+        // model consumes SCAN_MAX_SECONDS before any probe is sent.
+        const aiStartedAt = Date.now();
         try {
             ai = await generateAiPayloads(scanId, url, baseline, reconData);
         } catch (err) {
             addEvent(scanId, 'ai_payloads', 'error', 'AI Payload Generation Failed', String(err.message || err), {});
         }
+        const scanContext = scanCtx.getStore();
+        if (scanContext && scanContext.deadline) scanContext.deadline += Date.now() - aiStartedAt;
     }
 
     // Phase 1: Headers always; CORS only on dynamic pages (a static asset host
@@ -2214,6 +2506,22 @@ async function runDeterministic(scanId, url, options, completed) {
 
     await Promise.all([httpPromise, filePromise, ratePromise]);
 
+    // Phase 4b: token / session-integrity and request-forgery checks. Cheap
+    // (1-2 requests each); stored-XSS submits marker data to discovered forms
+    // and re-reads the page, so it is opt-in via checkStoredXss.
+    if (options.checkJwt !== false && !scanBudgetExhausted()) {
+        await checkJwt(scanId, url, options);
+        completed.push('jwt_analysis');
+    }
+    if (options.checkCsrf !== false && !scanBudgetExhausted()) {
+        await checkCsrf(scanId, url, options);
+        completed.push('csrf_analysis');
+    }
+    if (options.checkStoredXss && !scanBudgetExhausted()) {
+        await checkStoredXss(scanId, url, options);
+        completed.push('stored_xss');
+    }
+
     // Phase 5: type-appropriate fuzzing of every discovered input surface
     // (parameterised links, forms, API paths). Placed last on purpose so it can
     // only consume leftover request budget — the checks above behave exactly as
@@ -2230,6 +2538,7 @@ async function runDeterministic(scanId, url, options, completed) {
             ssrf: (u, payloads, o) => checkSsrf(scanId, u, payloads, o),
         };
         const surfaceSummary = await surfaces.runSurfaceFuzzing({
+            maxSurfaces: options.maxSurfaces,
             scanId, url, baselineTime, reconData, ai,
             deps: {
                 fetchSafe, addEvent, simpleHash, isSoft404, config,
@@ -2347,6 +2656,95 @@ async function finalizeScan(scanId, completed, options, url, status = 'completed
     console.log(`[scan:${scanId}] completed — ${vulnerabilities.length} vulns (+${hardening.length} hardening), risk ${score}/100 (${level})`);
 }
 
+// ── Authenticated scanning ───────────────────────────────────────────────────
+// Carry a logged-in session through the whole scan so pages behind a login can
+// be reached. Credentials are supplied by the operator (never guessed) as a raw
+// cookie / headers, or an auto-login that posts credentials and captures the
+// resulting session cookie and/or bearer token.
+
+/** Read a dotted path (e.g. "authentication.token") from a parsed object. */
+function readJsonPath(obj, path) {
+    return String(path || '').split('.').filter(Boolean).reduce((acc, key) => (acc == null ? acc : acc[key]), obj);
+}
+
+/**
+ * Perform an auto-login and return the credentials to attach to later requests.
+ * Runs inside the scan context, so the login request is scope-checked and the
+ * session cookie it sets is captured into the shared jar automatically.
+ * @returns {Promise<{ ok: boolean, headers: object, reason?: string }>}
+ */
+async function performLogin(login) {
+    const headers = {};
+    if (!login || !login.url || !login.fields || typeof login.fields !== 'object') {
+        return { ok: false, headers, reason: 'login url and fields are required' };
+    }
+    const encoding = login.contentType === 'form' ? 'form' : 'json';
+    const body = encoding === 'form'
+        ? new URLSearchParams(login.fields).toString()
+        : JSON.stringify(login.fields);
+    const contentType = encoding === 'form' ? 'application/x-www-form-urlencoded' : 'application/json';
+    const resp = await fetchSafe(login.url, {
+        method: login.method || 'POST',
+        redirect: 'manual',
+        headers: { 'Content-Type': contentType, 'User-Agent': UA },
+        body,
+    }, 10000);
+    if (!resp) return { ok: false, headers, reason: 'login request failed or was out of scope' };
+    let text = '';
+    try { text = await resp.text(); } catch { /* ignore */ }
+
+    // A bearer token returned in the JSON body (e.g. Juice Shop's
+    // authentication.token) is attached as an Authorization header.
+    if (login.tokenJsonPath) {
+        let token = null;
+        try { token = readJsonPath(JSON.parse(text), login.tokenJsonPath); } catch { /* not JSON */ }
+        if (token) headers[login.tokenHeader || 'Authorization'] = `${login.tokenScheme || 'Bearer'} ${token}`.trim();
+    }
+    // The session cookie (if any) is already captured in ctx.cookies by
+    // fetchSafe's captureCookies. Success = we got a token, a cookie, or a
+    // non-refused status.
+    const ctx = scanCtx.getStore();
+    const gotCookie = !!(ctx && ctx.cookies && ctx.cookies.size > 0);
+    const gotToken = Object.keys(headers).length > 0;
+    const accepted = resp.status < 400;
+    if (!gotToken && !gotCookie && !accepted) {
+        return { ok: false, headers, reason: `login refused (HTTP ${resp.status})` };
+    }
+    return { ok: true, headers, reason: `token=${gotToken}, cookie=${gotCookie}, status=${resp.status}` };
+}
+
+/**
+ * Establish the authenticated session for a scan from options.auth:
+ *   { cookie, headers, login:{ url, fields, contentType, tokenJsonPath, ... } }
+ * Populates ctx.authHeaders / ctx.cookies. Emits a status event.
+ */
+async function setupAuthSession(scanId, auth) {
+    const ctx = scanCtx.getStore();
+    if (!ctx || !auth || typeof auth !== 'object') return;
+    if (typeof auth.cookie === 'string' && auth.cookie.trim()) {
+        ctx.authHeaders.Cookie = auth.cookie.trim();
+    }
+    if (auth.headers && typeof auth.headers === 'object' && !Array.isArray(auth.headers)) {
+        for (const [k, v] of Object.entries(auth.headers)) {
+            if (typeof v === 'string') ctx.authHeaders[k] = v;
+        }
+    }
+    if (auth.login && typeof auth.login === 'object') {
+        const result = await performLogin(auth.login);
+        if (result.ok) {
+            Object.assign(ctx.authHeaders, result.headers);
+            addEvent(scanId, 'initialization', 'info', 'Authenticated Session Established',
+                `Logged in via ${auth.login.url} — scanning as an authenticated user (${result.reason}).`, {});
+        } else {
+            addEvent(scanId, 'initialization', 'warning', 'Login Failed',
+                `Auto-login did not establish a session: ${result.reason}. Scanning unauthenticated.`, { severity: 'info' });
+        }
+    } else if (Object.keys(ctx.authHeaders).length > 0) {
+        addEvent(scanId, 'initialization', 'info', 'Authenticated Session Provided',
+            'Using operator-supplied session credentials for this scan.', {});
+    }
+}
+
 async function runScan(scanId, url, options = {}) {
     const completed = [];
     const mode = options.mode || 'deterministic';
@@ -2359,6 +2757,7 @@ async function runScan(scanId, url, options = {}) {
         targetUrl: url,
         requestCount: 0,
         cookies: new Map(),
+        authHeaders: {},
         requestFailures: 0,
         maxRequests: options.maxRequests ?? config.scanner.maxRequests,
         deadline: Date.now() + (options.maxSeconds ?? config.scanner.maxSeconds) * 1000,
@@ -2366,6 +2765,15 @@ async function runScan(scanId, url, options = {}) {
         budgetExhausted: false,
         cancelled: false,
     };
+
+    // Thorough mode widens coverage: more endpoints/surfaces and a larger
+    // request/time budget. Explicit per-scan overrides still win.
+    if (options.intensity === 'thorough') {
+        if (options.maxRequests == null) ctx.maxRequests = config.scanner.maxRequests * 2;
+        if (options.maxSeconds == null) ctx.deadline = Date.now() + config.scanner.maxSeconds * 2 * 1000;
+        options.maxEndpoints = options.maxEndpoints ?? config.scanner.scanDiscovery.maxEndpoints * 3;
+        options.maxSurfaces = options.maxSurfaces ?? config.scanner.scanDiscovery.maxSurfaces * 2;
+    }
 
     recordedFindings.set(scanId, new Set());
 
@@ -2379,6 +2787,8 @@ async function runScan(scanId, url, options = {}) {
                 return;
             }
 
+            if (options.auth) await setupAuthSession(scanId, options.auth);
+
             const useAgent = (mode === 'agent' || mode === 'hybrid') && config.llm.enabled;
 
             if (useAgent) {
@@ -2387,12 +2797,14 @@ async function runScan(scanId, url, options = {}) {
                 // fixed checks when the model stops early or misses a surface.
                 const baselineOptions = mode === 'agent' ? { ...options, useAi: false } : options;
                 await runDeterministic(scanId, url, baselineOptions, completed);
+                // The request cap is shared across both phases. Time is not:
+                // SCAN_MAX_SECONDS bounds the deterministic engine and
+                // AGENT_MAX_SECONDS bounds the agent (see .env.example).
                 const remainingRequests = Math.max(0, ctx.maxRequests - ctx.requestCount);
-                const remainingSeconds = Math.max(0, Math.floor((ctx.deadline - Date.now()) / 1000));
-                if (scanBudgetExhausted() || remainingRequests === 0 || remainingSeconds === 0) {
+                if (remainingRequests === 0) {
                     agentCoverageComplete = false;
                     addEvent(scanId, 'agent', 'warning', 'Agent Probes Skipped',
-                        'The deterministic phase used the shared request or time budget; adaptive agent probes were not started. Treat coverage as incomplete.', { severity: 'info' });
+                        'The deterministic phase used the shared request budget; adaptive agent probes were not started. Treat coverage as incomplete.', { severity: 'info' });
                 } else {
                     addEvent(scanId, 'agent', 'info', 'Starting Autonomous Agent',
                         `Mode: ${mode}. The model will add adaptive probes within the remaining shared scan budget.`, {});
@@ -2400,7 +2812,7 @@ async function runScan(scanId, url, options = {}) {
                         useAi: true,
                         baselineTime: undefined,
                         maxRequests: Math.min(config.agent.maxRequests, remainingRequests),
-                        maxSeconds: Math.min(config.agent.maxSeconds, remainingSeconds),
+                        maxSeconds: config.agent.maxSeconds,
                     }, {
                     addEvent,
                     addVuln,
@@ -2448,6 +2860,198 @@ async function runScan(scanId, url, options = {}) {
     }
 }
 
+// ── JWT weakness analysis ─────────────────────────────────────────────────────
+const crypto = require('node:crypto');
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g;
+const JWT_WEAK_SECRETS = ['secret', 'password', '123456', 'changeme', 'jwt', 'admin',
+    'your-256-bit-secret', 'secretkey', 'key', 'token', 'qwerty', 'test'];
+
+function b64urlJson(part) {
+    try { return JSON.parse(Buffer.from(part.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')); }
+    catch { return null; }
+}
+
+/**
+ * Analyse a JWT for the classic server-side auth weaknesses. Returns a finding
+ * object (or null). Pure function — no I/O — so it is easy to unit-test.
+ */
+function analyzeJwt(token) {
+    const parts = String(token || '').split('.');
+    if (parts.length < 2) return null;
+    const header = b64urlJson(parts[0]);
+    const payload = b64urlJson(parts[1]);
+    if (!header || !payload) return null;
+    const alg = String(header.alg || '').toUpperCase();
+
+    if (alg === 'NONE') {
+        return { severity: 'critical', cvss: 9.1, kind: 'jwt_none',
+            title: 'JWT Signature Not Verified (alg: none)',
+            detail: 'The token header sets alg="none", so the server accepts unsigned tokens — an attacker can forge any identity.' };
+    }
+    if (alg.startsWith('HS') && parts.length === 3) {
+        const signingInput = `${parts[0]}.${parts[1]}`;
+        const hash = { HS256: 'sha256', HS384: 'sha384', HS512: 'sha512' }[alg];
+        if (hash) {
+            for (const secret of JWT_WEAK_SECRETS) {
+                const sig = crypto.createHmac(hash, secret).update(signingInput).digest('base64')
+                    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+                if (sig === parts[2]) {
+                    return { severity: 'critical', cvss: 9.1, kind: 'jwt_weak_secret',
+                        title: 'JWT Signed With a Weak/Guessable Secret',
+                        detail: `The HMAC secret is a common value ("${secret}"), so an attacker can mint valid tokens for any user.` };
+                }
+            }
+        }
+    }
+    if (payload.exp === undefined) {
+        return { severity: 'low', cvss: 3.1, kind: 'jwt_no_exp',
+            title: 'JWT Without an Expiry Claim',
+            detail: 'The token has no "exp" claim, so a stolen token is valid indefinitely.' };
+    }
+    return null;
+}
+
+/** Collect JWT strings from a body + response headers (Set-Cookie, Authorization). */
+function collectJwts(body, headers) {
+    const found = new Set();
+    for (const m of String(body || '').matchAll(JWT_RE)) found.add(m[0]);
+    try {
+        const cookie = headers && headers.get && headers.get('set-cookie');
+        if (cookie) for (const m of String(cookie).matchAll(JWT_RE)) found.add(m[0]);
+    } catch { /* ignore */ }
+    return [...found];
+}
+
+async function checkJwt(scanId, url, opts = {}) {
+    const ctx = scanCtx.getStore();
+    const tokens = new Set();
+    // Tokens from the authenticated session, if any.
+    if (ctx && ctx.authHeaders) {
+        for (const v of Object.values(ctx.authHeaders)) {
+            for (const m of String(v).matchAll(JWT_RE)) tokens.add(m[0]);
+        }
+    }
+    // Tokens echoed in the landing page / its headers.
+    const resp = await fetchSafe(url, { headers: { 'User-Agent': UA } });
+    if (resp) {
+        let body = '';
+        try { body = await resp.text(); } catch { /* ignore */ }
+        for (const t of collectJwts(body, resp.headers)) tokens.add(t);
+    }
+    const reported = new Set();
+    for (const token of tokens) {
+        const finding = analyzeJwt(token);
+        if (!finding || reported.has(finding.kind)) continue;
+        reported.add(finding.kind);
+        addVuln(scanId, {
+            type: 'jwt_weakness', severity: finding.severity,
+            title: finding.title,
+            description: finding.detail,
+            affectedEndpoint: url,
+            payload: `${token.slice(0, 24)}…`,
+            evidence: `JWT header/payload analysis: ${finding.kind}.`,
+            aiExplanation: 'JSON Web Tokens must be signed with a strong secret/key and carry an expiry; otherwise they can be forged or replayed.',
+            exploitation: 'An attacker forges or replays tokens to authenticate as any user.',
+            remediation: 'Use a strong signing key, reject alg=none, pin the expected algorithm, and set a short exp.',
+            cvssScore: finding.cvss,
+            kind: finding.severity === 'low' ? 'hardening' : undefined,
+            confidence: 0.9,
+        });
+    }
+}
+
+// ── CSRF (missing anti-CSRF protection on state-changing forms) ───────────────
+const CSRF_TOKEN_RE = /(?:csrf|xsrf|_token|authenticity_token|nonce|__requestverificationtoken|anticsrf)/i;
+
+async function checkCsrf(scanId, url, opts = {}) {
+    const resp = await fetchSafe(url, { headers: { 'User-Agent': UA } });
+    if (!resp) return;
+    let body = '';
+    try { body = await resp.text(); } catch { /* ignore */ }
+    let forms = [];
+    try { forms = surfaces.parseHtml(body, url).forms || []; } catch { /* ignore */ }
+    const sameSite = /set-cookie/i.test('') ? '' : (() => { try { return resp.headers.get('set-cookie') || ''; } catch { return ''; } })();
+    const cookieProtected = /samesite\s*=\s*(?:strict|lax)/i.test(sameSite);
+
+    for (const form of forms) {
+        const method = String(form.method || 'get').toLowerCase();
+        if (method !== 'post') continue; // only state-changing forms
+        const fieldNames = [...(form.params || []), ...Object.keys(form.values || {})];
+        const hasToken = fieldNames.some((n) => CSRF_TOKEN_RE.test(n));
+        if (hasToken || cookieProtected) continue;
+        addVuln(scanId, {
+            type: 'csrf', severity: 'medium',
+            title: 'Form Without CSRF Protection',
+            description: `The POST form at "${form.path || url}" has no anti-CSRF token field and no SameSite-protected session cookie, so a third-party site could submit it on a logged-in victim's behalf.`,
+            affectedEndpoint: new URL(form.path || form.url || url, url).toString(),
+            payload: `fields: ${fieldNames.slice(0, 8).join(', ') || '(none)'}`,
+            evidence: 'POST form with no CSRF token field; session cookie is not SameSite=Strict/Lax.',
+            aiExplanation: 'Without a per-request CSRF token or a SameSite cookie, a cross-site request can perform state-changing actions using the victim\'s session.',
+            exploitation: 'An attacker auto-submits this form from a malicious page to act as the victim.',
+            remediation: 'Add a per-session CSRF token to state-changing forms and/or set SameSite=Lax/Strict on the session cookie.',
+            cvssScore: 6.5,
+            kind: 'hardening',
+            confidence: 0.6,
+        });
+        return; // one representative finding per page is enough
+    }
+}
+
+// ── Stored / persistent XSS (best-effort, form-based) ─────────────────────────
+async function checkStoredXss(scanId, url, opts = {}) {
+    const resp = await fetchSafe(url, { headers: { 'User-Agent': UA } });
+    if (!resp) return;
+    let body = '';
+    try { body = await resp.text(); } catch { /* ignore */ }
+    let forms = [];
+    try { forms = surfaces.parseHtml(body, url).forms || []; } catch { /* ignore */ }
+    for (const form of forms) {
+        if (scanCancelled() || scanBudgetExhausted()) return;
+        const method = String(form.method || 'get').toLowerCase();
+        const fields = [...(form.params || [])].filter(Boolean);
+        if (fields.length === 0) continue;
+        const marker = `vulnixSX${Math.random().toString(36).slice(2, 8)}`;
+        const probe = `"><${marker}>`;
+        const payloadFields = {};
+        for (const f of fields) payloadFields[f] = probe;
+        const action = new URL(form.path || form.url || url, url).toString();
+        const req = method === 'post'
+            ? { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA }, body: new URLSearchParams(payloadFields).toString() }
+            : null;
+        if (req) { if (!(await fetchSafe(action, req))) continue; }
+        else {
+            const u = new URL(action);
+            for (const [k, v] of Object.entries(payloadFields)) u.searchParams.set(k, v);
+            if (!(await fetchSafe(u.toString(), { headers: { 'User-Agent': UA } }))) continue;
+        }
+        // Re-fetch the page the form lives on and the submission target; the
+        // marker rendered UNescaped means the stored value is reflected as HTML.
+        for (const viewUrl of new Set([url, action])) {
+            if (scanBudgetExhausted()) return;
+            const view = await fetchSafe(viewUrl, { headers: { 'User-Agent': UA } });
+            if (!view) continue;
+            let viewBody = '';
+            try { viewBody = await view.text(); } catch { /* ignore */ }
+            if (viewBody.includes(`<${marker}>`)) {
+                addVuln(scanId, {
+                    type: 'xss', severity: 'high',
+                    title: 'Stored / Persistent XSS',
+                    description: `Input submitted to "${form.path || action}" is stored and later rendered unescaped on ${viewUrl}, so an injected marker appears as raw HTML.`,
+                    affectedEndpoint: action,
+                    payload: probe,
+                    evidence: `Marker <${marker}> was returned unescaped after submission (stored XSS).`,
+                    aiExplanation: 'Stored XSS persists an attacker payload server-side; it executes for every user who views the page.',
+                    exploitation: 'An attacker stores a script that runs in every visitor\'s browser (session theft, defacement, worming).',
+                    remediation: 'Contextually output-encode stored values on render and validate input on write.',
+                    cvssScore: 8.0,
+                    confidence: 0.9,
+                });
+                return;
+            }
+        }
+    }
+}
+
 module.exports = {
     runScan,
     runDeterministic,
@@ -2463,12 +3067,19 @@ module.exports = {
     computeRiskScore,
     checkCspValue,
     checkSecurityHeaders,
+    scanBodyForDisclosure,
     checkCors,
     checkSqlInjection,
     checkXss,
     checkOpenRedirect,
     checkSensitiveFiles,
     checkHttpMethods,
+    performLogin,
+    checkJwt,
+    analyzeJwt,
+    checkCsrf,
+    checkStoredXss,
+    checkAuthBypass,
     checkRateLimit,
     checkTechnologyFingerprint,
     checkCommandInjection,

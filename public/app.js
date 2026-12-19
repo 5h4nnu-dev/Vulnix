@@ -411,7 +411,7 @@ async function loadScanDetail(scanId) {
       `;
     }
 
-    if (scan.status === 'completed' && vulnerabilities && vulnerabilities.length > 0) {
+    if (['completed', 'incomplete'].includes(scan.status) && vulnerabilities && vulnerabilities.length > 0) {
       loadPayloads(scanId, payloadsContainer);
     }
 
@@ -1013,13 +1013,15 @@ async function fetchAiStatus() {
 }
 
 async function init() {
+  // Load the dashboard behind the boot overlay. Navigating after the boot
+  // sequence overrode any sidebar click made while the overlay faded out.
+  navigateTo('dashboard');
   await bootSequence();
   MatrixRain.init();
   ParticleNetwork.init();
   setInterval(updateClock, 1000);
   updateClock();
   fetchAiStatus();
-  navigateTo('dashboard');
 
   const toggle = document.getElementById('matrix-toggle');
   if (toggle) {

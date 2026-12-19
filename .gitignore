@@ -5,3 +5,7 @@ secureprobe.db
 *.db-shm
 .env
 .DS_Store
+coverage/
+
+# Test coverage output
+coverage/

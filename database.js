@@ -273,7 +273,7 @@ const stmts = {
       COALESCE(SUM(medium_count), 0) as medium_count,
       COALESCE(SUM(low_count), 0) as low_count,
       COALESCE(AVG(risk_score), 0) as avg_risk_score
-    FROM scans WHERE status = 'completed'
+    FROM scans WHERE status IN ('completed', 'incomplete')
   `),
 
   topVulnTypes: db.prepare(`

@@ -20,7 +20,7 @@ function applyCookies(url, headers, jar) {
     const cookieHeader = [...values.entries()]
         .filter(([, cookie]) => (!cookie.secure || parsed.protocol === 'https:') &&
             pathMatches(parsed.pathname, cookie.path) && (!cookie.expiresAt || cookie.expiresAt > Date.now()))
-        .map(([name, cookie]) => `${name}=${cookie.value}`)
+        .map(([key, cookie]) => `${cookie.name || key.split(';', 1)[0]}=${cookie.value}`)
         .join('; ');
     if (!cookieHeader) return headers;
     const existingKey = Object.keys(headers).find((key) => key.toLowerCase() === 'cookie');
@@ -52,7 +52,7 @@ function captureCookies(url, responseHeaders, jar) {
             const expiresAt = Number.isFinite(maxAge)
                 ? Date.now() + Math.max(0, maxAge) * 1000
                 : (expiresAttr ? Date.parse(expiresAttr.slice(expiresAttr.indexOf('=') + 1)) : null);
-            values.set(key, { value, path, secure: attrs.some((attr) => /^secure$/i.test(attr)), expiresAt: Number.isFinite(expiresAt) ? expiresAt : null });
+            values.set(key, { name, value, path, secure: attrs.some((attr) => /^secure$/i.test(attr)), expiresAt: Number.isFinite(expiresAt) ? expiresAt : null });
         }
     }
     if (values.size) jar.set(origin, values);
