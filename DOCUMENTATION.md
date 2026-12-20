@@ -321,7 +321,7 @@ models deprioritized. Set `LLM_MODEL` to pin an exact model and skip discovery.
 | `SCAN_DISCOVERY_POST` | `true` | Allow the POST auth-bypass probe on login endpoints |
 | `SCAN_FUZZ_SURFACES` | `true` | Fuzz every discovered input surface with type-appropriate fixed + AI payloads |
 | `SCAN_DISCOVERY_SURFACES` | `12` | Max discovered surfaces fuzzed per scan |
-| `SCAN_DISCOVERY_DEPTH` | `1` | Same-origin link depth (`1` fetches pages linked directly from the target; `N` follows N link hops) |
+| `SCAN_DISCOVERY_DEPTH` | `1` | Same-origin link depth (`1` = target page only; `N` follows N-1 link hops) |
 | `SCAN_DISCOVERY_VISITED` | `30` | Max pages visited during recursive crawl |
 | `SCAN_DISCOVERY_PROBE_COMMON` | `false` | Probe common paths (e.g. /login, /api) if not linked |
 | `SCAN_DISCOVERY_COMMON_PATHS` | `/login,/signin,...` | Comma-separated paths to probe when enabled |

@@ -195,15 +195,43 @@ async function runRecon(url, fetchFn = global.fetch, opts = {}) {
             if (crawled.scripts) result.discoveredScripts = result.discoveredScripts ? result.discoveredScripts.concat(crawled.scripts) : crawled.scripts;
         } catch { /* ignore */ }
 
-        // Bounded common-path probing
+        // Common-path probing. Runs when opted in, and ALSO as a fallback when
+        // the homepage errored (>= 400) or discovery surfaced nothing scannable
+        // — so a site whose landing page is broken (e.g. a 500 from a failing
+        // backend) can still be reached via its well-known pages. The probe set
+        // is framework-aware: IIS/ASP(.NET) and PHP get their typical pages.
         try {
-            if (opts.probeCommon) {
-                const probed = await probeCommonPaths(url, fetchFn, opts);
-                if (Array.isArray(probed.endpoints)) {
-                    const all = new Map();
-                    (result.endpoints || []).forEach(e => { const k = (e.path||'').toString(); if (k) all.set(k, e); });
-                    probed.endpoints.forEach(e => { const k = (e.path||'').toString(); if (!all.has(k)) all.set(k, e); });
-                    result.endpoints = Array.from(all.values());
+            const nothingFound = (result.endpoints || []).length === 0 &&
+                (result.links || []).length === 0 && (result.forms || []).length === 0;
+            const rootErrored = typeof result.status === 'number' && result.status >= 400;
+            const fwPaths = frameworkCommonPaths(headers, body);
+            const doProbe = opts.probeCommon || rootErrored || (nothingFound && fwPaths.length > 0);
+            if (doProbe) {
+                let paths = [
+                    ...((opts.probeCommon && Array.isArray(opts.commonPaths)) ? opts.commonPaths : []),
+                    ...fwPaths,
+                ];
+                if (rootErrored && paths.length === 0) {
+                    paths = ['/login', '/index.php', '/index.asp', '/default.asp', '/default.aspx', '/home', '/admin', '/index.html'];
+                }
+                // dedupe
+                paths = Array.from(new Set(paths.map((x) => String(x).trim()).filter(Boolean)));
+                if (paths.length) {
+                    const probed = await probeCommonPaths(url, fetchFn, {
+                        paths,
+                        maxProbes: Math.max(opts.maxProbesPerEndpoint || 4, Math.min(paths.length, 16)),
+                    });
+                    if (Array.isArray(probed.endpoints) && probed.endpoints.length) {
+                        const all = new Map();
+                        (result.endpoints || []).forEach(e => { const k = (e.path||'').toString(); if (k) all.set(k, e); });
+                        probed.endpoints.forEach(e => { const k = (e.path||'').toString(); if (k && !all.has(k)) all.set(k, e); });
+                        result.endpoints = Array.from(all.values());
+                    }
+                    if (Array.isArray(probed.links) && probed.links.length) result.links = (result.links || []).concat(probed.links);
+                    if (Array.isArray(probed.forms) && probed.forms.length) result.forms = (result.forms || []).concat(probed.forms);
+                    if (probed.endpoints?.length || probed.links?.length || probed.forms?.length) {
+                        result.fallbackProbed = (rootErrored || nothingFound) && !opts.probeCommon;
+                    }
                 }
             }
         } catch { /* ignore */ }
@@ -244,6 +272,8 @@ function scoreEndpoint(pathname) {
     if (/(?:search|query|login|register|signin|signup|authenticate|logout|feedback|reviews?|basket|checkout|orders?|addresses?|complaints?|recycle|tracking|payments?|wallets?|products?|users?)/.test(p)) s += 2;
     if (/(?:import|export|admin|config|debug|metrics|health|whoami|save|change|reset|continue|image-captcha|memories|rewards?|web3|country|deluxe|chat|repeat)/.test(p)) s -= 1;
     if (p.endsWith('/')) s -= 1;
+    // Login endpoints carry the auth-bypass probe; keep them in the probed set.
+    if (/(?:login|signin|authenticate)/.test(p) && !/logout/.test(p)) s += 2;
     return s;
 }
 
@@ -363,7 +393,9 @@ async function discoverEndpoints(baseUrl, body, fetchFn = global.fetch, opts = {
 
     const endpoints = Array.from(map.entries())
         .map(([path, info]) => ({ path, params: Array.from(info.params), source: info.source }))
-        .sort((a, b) => scoreEndpoint(b.path) - scoreEndpoint(a.path));
+        // Endpoints with known parameters are the most injectable surfaces;
+        // rank them ahead of parameterless (often client-side) routes.
+        .sort((a, b) => (scoreEndpoint(b.path) + (b.params.length ? 3 : 0)) - (scoreEndpoint(a.path) + (a.params.length ? 3 : 0)));
 
     return { endpoints, scripts, links: parsed.links, forms: parsed.forms };
 }
@@ -395,9 +427,9 @@ async function crawlEndpoints(baseUrl, startBody, fetchFn = global.fetch, opts =
     let scripts = 0;
     while (queue.length > 0 && visited.size <= maxVisited) {
         const item = queue.shift();
-        // `maxDepth: 1` means fetch pages linked directly from the root. The
-        // former >= check skipped every queued page at the default depth.
-        if (!item || item.depth > maxDepth) continue;
+        // `maxDepth: 1` means the target page only (no extra fetches); each
+        // additional level follows one more same-origin link hop.
+        if (!item || item.depth >= maxDepth) continue;
         try {
             const resp = await fetchFn(item.url, { method: 'GET', headers: { 'User-Agent': UA } }, 10000);
             if (!resp) continue;
@@ -429,32 +461,64 @@ async function crawlEndpoints(baseUrl, startBody, fetchFn = global.fetch, opts =
     return { endpoints: Array.from(endpointsMap.values()), links, forms, scripts };
 }
 
+/**
+ * Well-known page paths to probe for a detected backend. IIS commonly fronts
+ * both classic ASP and ASP.NET, so both extensions are probed when IIS/ASP is
+ * seen. Used by the fallback discovery when the homepage is broken.
+ */
+function frameworkCommonPaths(headers = {}, body = '') {
+    const h = {};
+    for (const k of Object.keys(headers || {})) h[k.toLowerCase()] = String(headers[k] || '').toLowerCase();
+    const server = h['server'] || '';
+    const powered = h['x-powered-by'] || '';
+    const lowerBody = String(body || '').toLowerCase();
+    const paths = new Set();
+    const isIisAsp = /iis|asp\.net/.test(server) || /asp\.net/.test(powered) || !!h['x-aspnet-version'] || /\.aspx?\b/.test(lowerBody);
+    const isPhp = /php/.test(powered) || /php/.test(server) || /\.php\b/.test(lowerBody);
+    if (isIisAsp) {
+        ['/Default.asp', '/login.asp', '/search.asp', '/showforum.asp', '/showthread.asp', '/register.asp',
+         '/Default.aspx', '/login.aspx', '/search.aspx', '/register.aspx', '/News.aspx', '/Comments.aspx'].forEach((x) => paths.add(x));
+    }
+    if (isPhp) ['/index.php', '/login.php', '/search.php', '/admin.php'].forEach((x) => paths.add(x));
+    return Array.from(paths);
+}
+
 async function probeCommonPaths(baseUrl, fetchFn = global.fetch, opts = {}) {
-    const commonPaths = opts.commonPaths || ['/login', '/signin', '/register', '/api'];
-    const max = opts.maxProbesPerEndpoint != null ? opts.maxProbesPerEndpoint : 4;
+    const list = opts.paths || opts.commonPaths || ['/login', '/signin', '/register', '/api'];
+    const max = opts.maxProbes != null ? opts.maxProbes
+        : (opts.maxProbesPerEndpoint != null ? opts.maxProbesPerEndpoint : 4);
     const endpointsMap = new Map();
+    const links = [];
+    const forms = [];
     let base;
-    try { base = new URL(baseUrl); } catch { return { endpoints: [] }; }
-    const toProbe = commonPaths.slice(0, max);
+    try { base = new URL(baseUrl); } catch { return { endpoints: [], links: [], forms: [] }; }
+    const seen = new Set();
+    const toProbe = [];
+    for (const p of list) {
+        const key = String(p).trim();
+        if (key && !seen.has(key)) { seen.add(key); toProbe.push(key); }
+        if (toProbe.length >= max) break;
+    }
     for (const p of toProbe) {
         try {
             const url = new URL(p, base);
             if (url.hostname !== base.hostname || url.port !== base.port) continue;
             const resp = await fetchFn(url.toString(), { method: 'GET', headers: { 'User-Agent': UA } }, 8000);
             if (!resp) continue;
+            // A 4xx/5xx probe is not a scannable surface; drain and skip it.
+            if (resp.status >= 400) { try { await resp.text(); } catch { /* ignore */ } continue; }
             const body = await resp.text().catch(() => '');
             const dom = parseHtml(body, url.toString());
             const path = url.pathname;
-            if (!endpointsMap.has(path)) endpointsMap.set(path, { path, params: [], source: 'probe' });
+            if (!endpointsMap.has(path)) endpointsMap.set(path, { path, params: Array.from(url.searchParams.keys()), source: 'probe' });
             for (const link of dom.links || []) {
+                links.push(link);
                 if (!endpointsMap.has(link.path)) endpointsMap.set(link.path, { path: link.path, params: link.params, source: 'probe' });
             }
-            for (const form of dom.forms || []) {
-                if (!endpointsMap.has(form.path)) endpointsMap.set(form.path, { path: form.path, params: form.params, source: 'probe' });
-            }
+            for (const form of dom.forms || []) forms.push(form);
         } catch { /* ignore */ }
     }
-    return { endpoints: Array.from(endpointsMap.values()) };
+    return { endpoints: Array.from(endpointsMap.values()), links, forms };
 }
 
 module.exports = {
@@ -472,4 +536,5 @@ module.exports = {
     discoverEndpoints,
     crawlEndpoints,
     probeCommonPaths,
+    frameworkCommonPaths,
 };

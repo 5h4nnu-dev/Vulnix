@@ -14,6 +14,43 @@ const app = express();
 app.disable('x-powered-by');
 const PORT = config.port;
 
+function sanitizeAuth(auth) {
+    if (!auth || typeof auth !== 'object' || Array.isArray(auth)) return null;
+    const out = {};
+    if (typeof auth.cookie === 'string' && auth.cookie.trim() && auth.cookie.length <= 4096) {
+        out.cookie = auth.cookie.trim();
+    }
+    if (auth.headers && typeof auth.headers === 'object' && !Array.isArray(auth.headers)) {
+        const headers = {};
+        for (const [k, v] of Object.entries(auth.headers)) {
+            if (typeof k === 'string' && typeof v === 'string' && k.length <= 64 && v.length <= 4096 &&
+                !/^(host|content-length)$/i.test(k)) headers[k] = v;
+        }
+        if (Object.keys(headers).length) out.headers = headers;
+    }
+    if (auth.login && typeof auth.login === 'object' && typeof auth.login.url === 'string' &&
+        auth.login.fields && typeof auth.login.fields === 'object' && !Array.isArray(auth.login.fields)) {
+        const fields = {};
+        for (const [k, v] of Object.entries(auth.login.fields)) {
+            if (typeof k === 'string' && (typeof v === 'string' || typeof v === 'number')) fields[k] = String(v);
+        }
+        if (Object.keys(fields).length) {
+            out.login = {
+                url: auth.login.url,
+                fields,
+                method: auth.login.method === 'GET' ? 'GET' : 'POST',
+                contentType: auth.login.contentType === 'form' ? 'form' : 'json',
+            };
+            if (typeof auth.login.tokenJsonPath === 'string' && auth.login.tokenJsonPath.length <= 128) {
+                out.login.tokenJsonPath = auth.login.tokenJsonPath;
+                if (typeof auth.login.tokenHeader === 'string' && auth.login.tokenHeader.length <= 64) out.login.tokenHeader = auth.login.tokenHeader;
+                if (typeof auth.login.tokenScheme === 'string' && auth.login.tokenScheme.length <= 32) out.login.tokenScheme = auth.login.tokenScheme;
+            }
+        }
+    }
+    return Object.keys(out).length ? out : null;
+}
+
 function isLoopbackBind(host) {
     const value = String(host || '').toLowerCase();
     return value === 'localhost' || value === '::1' || value === '127.0.0.1' || value.startsWith('127.');
@@ -51,7 +88,7 @@ app.use('/api', (req, res, next) => {
 
 // Create a new scan
 app.post('/api/scans', async (req, res) => {
-    const { url, options, mode, useAi, aiModel, authorized } = req.body || {};
+    const { url, options, mode, useAi, aiModel, authorized, auth, intensity } = req.body || {};
 
     if (!url || typeof url !== 'string') {
         return res.status(400).json({ error: 'URL is required' });
@@ -75,8 +112,10 @@ app.post('/api/scans', async (req, res) => {
     const wantsAi = useAi === true || scanMode === 'agent' || scanMode === 'hybrid';
     const aiOn = wantsAi && config.llm.enabled;
 
-    // Authorization gate for AI-driven/autonomous offensive testing.
-    if (aiOn && config.security.requireAuthorization && authorized !== true) {
+    // Authenticated scanning sends operator-supplied credentials to the target,
+    // so it always requires explicit authorization — as does AI/agent mode.
+    const sanitizedAuth = sanitizeAuth(auth);
+    if ((aiOn || sanitizedAuth) && config.security.requireAuthorization && authorized !== true) {
         return res.status(403).json({
             error: 'Authorization required: set authorized=true to confirm you have permission to test this target.',
         });
@@ -96,8 +135,12 @@ app.post('/api/scans', async (req, res) => {
         checkHttpMethods: true,
         checkRateLimit: true,
         checkSensitiveFiles: true,
+        checkCsrf: true,
+        checkJwt: true,
+        checkStoredXss: true,
         mode: scanMode,
         useAi: aiOn,
+        intensity: intensity === 'thorough' ? 'thorough' : 'normal',
     };
     // Only accept the supported boolean check switches from the request.
     // In particular, callers cannot override mode, AI authorization, scope,
@@ -107,6 +150,7 @@ app.post('/api/scans', async (req, res) => {
         'checkOpenRedirect', 'checkCommandInjection', 'checkPathTraversal',
         'checkSsrf', 'checkPromptInjection', 'checkApiEndpoints',
         'checkHttpMethods', 'checkRateLimit', 'checkSensitiveFiles', 'checkSurfaces',
+        'checkCsrf', 'checkJwt', 'checkStoredXss',
     ];
     if (options && typeof options === 'object' && !Array.isArray(options)) {
         for (const key of checkOptions) {
@@ -116,19 +160,21 @@ app.post('/api/scans', async (req, res) => {
 
     const id = uuid();
 
+    // Persist the scan options WITHOUT credentials — auth is runtime-only and
+    // must never be written to the database or returned by the API.
     stmts.insertScan.run({
         id,
         url: normalizedUrl,
         status: 'pending',
-        options: JSON.stringify(scanOptions),
+        options: JSON.stringify({ ...scanOptions, authenticated: !!sanitizedAuth }),
         stages_completed: '[]',
         mode: scanMode,
         use_ai: aiOn ? 1 : 0,
         llm_model: aiOn ? (aiModel || config.llm.model || null) : null,
     });
 
-    // Fire scan in the background
-    runScan(id, normalizedUrl, scanOptions).catch((err) => {
+    // Fire scan in the background (credentials passed in memory only).
+    runScan(id, normalizedUrl, { ...scanOptions, auth: sanitizedAuth }).catch((err) => {
         console.error(`[scan:${id}] runner error:`, err);
     });
 
