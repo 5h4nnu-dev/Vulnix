@@ -17,6 +17,8 @@ prompt-injection attempts hidden in target responses, and exports professional
 
 ## Quick Start
 
+Requires Node.js 20.18 or later (22 LTS or newer recommended).
+
 ```bash
 npm install
 npm start
@@ -32,6 +34,36 @@ npm run dev
 
 No external database is required — SQLite runs locally and stores data in
 `secureprobe.db`.
+
+---
+
+## Try it against a local vulnerable app (authorized by design)
+
+Purpose-built vulnerable apps exist so scanners can be tested legally and
+safely. Run one locally with Docker and scan it over the loopback interface —
+nothing leaves your machine:
+
+```bash
+# OWASP Juice Shop (modern SPA + REST API)
+docker run --rm -d --name juice-shop -p 127.0.0.1:3000:3000 bkimminich/juice-shop
+```
+
+Then start Vulnix with loopback scanning enabled and scan the app:
+
+```bash
+ALLOW_INTERNAL_IPS=true npm start
+# In the UI, scan http://127.0.0.1:3000/ and tick "I am authorized to test this target"
+```
+
+On Juice Shop, Vulnix reports (deterministic mode) the error-based **SQL
+injection** in product search, the **SQL-injection authentication bypass** on
+the login endpoint, and the **permissive wildcard CORS** policy.
+
+Other apps published only for scanner testing include
+[Google Firing Range](https://public-firing-range.appspot.com/) and HCL's
+[Altoro Mutual demo](http://demo.testfire.net/). Only scan a remote target when
+its own site states it is published for security testing, or you have written
+permission from its owner.
 
 ---
 
@@ -147,13 +179,60 @@ AI/autonomous modes require the **"I am authorized"** confirmation in the UI (an
 
 ---
 
+## Authenticated scanning
+
+Most interesting vulnerabilities sit behind a login. Supply a session and Vulnix
+carries it through every request (same-host only — credentials are never sent to
+a third-party origin reached via a redirect, and are never persisted). Because
+this sends your credentials to the target, it requires `authorized: true`.
+
+```jsonc
+POST /api/scans
+{
+  "url": "http://127.0.0.1:3001/",
+  "authorized": true,
+  "intensity": "thorough",
+  "auth": {
+    // any one (or a combination) of:
+    "cookie": "session=abc; role=admin",            // raw Cookie header
+    "headers": { "Authorization": "Bearer <token>" }, // custom headers
+    "login": {                                        // or auto-login
+      "url": "http://127.0.0.1:3001/rest/user/login",
+      "fields": { "email": "you@test.local", "password": "…" },
+      "contentType": "json",                          // or "form"
+      "tokenJsonPath": "authentication.token"         // extract a bearer token
+    }
+  }
+}
+```
+
+The scan event log shows **Authenticated Session Established** (or a login
+failure) so you can confirm the session took effect.
+
+---
+
 ## Features
 
 - 🛡️ **Deterministic engine** — security headers, cookie flags, CORS, SQLi
   (error/time/boolean), XSS (encoding-aware), open redirect, HTTP methods,
   sensitive files (signature-validated), rate limiting, tech fingerprinting.
-- ⚡ **New active checks** — OS command injection (output + time based), path
+- ⚡ **Active checks** — OS command injection (output + time based), path
   traversal/LFI, and SSRF (cloud-metadata aware).
+- 🔑 **Authentication-bypass & login testing** — multi-payload SQL-injection probe
+  across common credential fields (email/username/user/uid) in JSON and form
+  encodings, confirmed by a genuinely authenticated response (token/cookie).
+- 🪪 **JWT weakness analysis** — flags `alg:none`, weak/guessable HMAC secrets,
+  and tokens with no expiry, from tokens seen in responses or the session.
+- 🔁 **CSRF checks** — state-changing POST forms with no anti-CSRF token and no
+  SameSite-protected session cookie.
+- 💉 **Stored/persistent XSS** — submits a unique marker to discovered forms and
+  re-reads the page to confirm the value is rendered unescaped.
+- 🔐 **Authenticated scanning** — carry a logged-in session through the whole scan
+  (raw cookie, custom headers, or an auto-login that captures the session cookie
+  and/or bearer token) so pages behind a login are reached. Credentials are
+  held in memory only — never written to the database or returned by the API.
+- 📈 **Scan intensity** — `normal` or `thorough`; thorough widens endpoint/surface
+  coverage and doubles the request/time budget.
 - 🤖 **AI payload generation** — the model writes custom payloads tailored to the
   endpoint, technology, and context; every payload is schema-validated and
   safety-filtered before use.
@@ -306,6 +385,54 @@ Vulnix/
 ├── public/              # Vanilla SPA (HTML/CSS/JS)
 └── tests/               # Jest + supertest suites
 ```
+
+---
+
+## Scope and limitations
+
+Vulnix is a focused scanner, not a replacement for Burp Suite, OWASP ZAP or
+Nuclei. It is honest about what it does and does not cover.
+
+**Covered:** security headers & cookie flags, CORS, reflected & stored XSS,
+SQL injection (error/time/boolean) and SQLi authentication bypass, OS command
+injection, path traversal/LFI, SSRF (cloud-metadata aware), open redirect, HTTP
+methods, sensitive files, rate limiting, CSRF (missing-token), JWT weaknesses,
+and target-side prompt injection — on both unauthenticated and (with a supplied
+session) authenticated surfaces.
+
+**Not covered — by design, and why:**
+
+- **DOM-based XSS and client-side-rendered sinks.** Vulnix does not run a
+  JavaScript engine, so it cannot observe DOM mutations or client-side routing
+  sinks. A headless-browser crawler (e.g. Playwright) would be needed.
+- **Business-logic flaws** (price tampering, broken workflows, IDOR semantics).
+  These are app-specific and not generically automatable; they need a human.
+- **Broken access control beyond reach.** Authenticated scanning lets Vulnix
+  *reach* behind-login endpoints, but it does not yet diff authenticated vs
+  unauthenticated responses to prove horizontal/vertical privilege escalation.
+- **Blind SSRF / blind injection** without an out-of-band callback service.
+- **Coverage is bounded.** Discovery and probing are capped (raise them with
+  `intensity: "thorough"`); a clean result means nothing was found in the
+  surfaces and checks that completed, not that the target is vulnerability-free.
+
+Every scan's event log states the coverage it achieved, which checks were
+skipped, and whether the request/time budget was exhausted.
+
+---
+
+## Dependency advisories
+
+`npm audit` reports a few moderate advisories in the **`css-what`** package,
+pulled in transitively by `cheerio` (the HTML parser): `cheerio -> css-select
+-> css-what`. These are ReDoS / stack-exhaustion issues triggered by parsing
+**attacker-controlled CSS selector strings**.
+
+They are **not reachable in Vulnix**: every CSS selector passed to `cheerio` is
+a hardcoded string literal in this project's own source (`recon.js`,
+`surfaces.js`) — a scanned target never controls a selector. The only patched
+`css-what` (8.1.0+) is ESM-only and would break `require()` on the supported
+Node range (>= 20.18), so it is intentionally **not** force-upgraded. Production
+runtime dependencies are otherwise clean.
 
 ---
 

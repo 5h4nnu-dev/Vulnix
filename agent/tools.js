@@ -14,7 +14,7 @@ const { hasExecutableXssToken, isInsideHtmlComment, isInsideQuotedAttribute, isR
 const { AsyncLocalStorage } = require('node:async_hooks');
 const requestBudget = new AsyncLocalStorage();
 const responseTimers = new WeakMap();
-const { checkResolvedScope } = require('./policy');
+const { checkResolvedScope, TESTABLE_TYPES } = require('./policy');
 const { applyCookies, captureCookies } = require('../http/session');
 
 // ── Small self-contained helpers (avoid coupling to scanner.js) ───────────────
@@ -79,6 +79,7 @@ async function fetchSafe(url, opts = {}, timeoutMs = 10000) {
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
     try {
         const headers = applyCookies(currentUrl, callerHeaders, budget?.cookies);
         requestOpts.headers = headers;
@@ -176,7 +177,7 @@ const SQL_ERROR_PATTERNS = [
     /database error/i, /microsoft ole db/i,
 ];
 
-const TRAVERSAL_SIGNATURES = [/root:x:0:0/, /daemon:x:1:1/, /\[fonts\]/i, /\[extensions\]/i, /for 16-bit app support/i];
+const TRAVERSAL_SIGNATURES = [/\broot:[^:\s]{0,2}:0:0:/, /\bdaemon:[^:\s]{0,2}:1:1:/, /\[fonts\]/i, /\[extensions\]/i, /for 16-bit app support/i];
 
 // ── Observation builders ─────────────────────────────────────────────────────
 
@@ -627,7 +628,10 @@ async function execute(name, args, state) {
             if (!obs || obs.complete !== true || !obs.result || obs.result.vulnerable !== true || obs.result.confirmed !== true && obs.result.technique !== 'time') {
                 return { ok: false, error: 'a finding requires a recent positive test_parameter result' };
             }
-            if (a.type && a.type !== obs.vuln_type) {
+            // The recorded type always comes from the confirmed test. Only a
+            // different *known* class is a contradiction; a generic label such
+            // as "vulnerability" is ignored.
+            if (a.type && TESTABLE_TYPES.has(a.type) && a.type !== obs.vuln_type) {
                 return { ok: false, error: `finding type must match tested type ${obs.vuln_type}` };
             }
             if (typeof a.title !== 'string' || !a.title.trim() || typeof a.description !== 'string' || !a.description.trim()) {

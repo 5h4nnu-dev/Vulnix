@@ -301,7 +301,11 @@ describe('runSurfaceFuzzing', () => {
             reconData: { base, forms: [{ url: 'http://target.test/login', path: '/login', method: 'post', params: ['user', 'pass'] }] },
             ai: {}, deps,
         });
-        const baseline = calls.fetches.find((f) => f.url.endsWith('/login'));
+        // A GET bootstrap (hidden form state + session cookie) precedes the
+        // POST baseline.
+        const loginFetches = calls.fetches.filter((f) => f.url.endsWith('/login'));
+        expect(loginFetches[0].init.method).toBe('GET');
+        const baseline = loginFetches.find((f) => f.init.method === 'POST');
         expect(baseline).toBeDefined();
         expect(baseline.init.method).toBe('POST');
         expect(baseline.init.body).toContain('user=1');
