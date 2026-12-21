@@ -23,21 +23,32 @@ async function apiFetch(url, opts = {}) {
   return resp;
 }
 
-function navigateTo(page, data) {
+// ── Navigation ────────────────────────────────────────────────────────────
+
+function showPage(page, data) {
   $$('.page').forEach((p) => p.classList.remove('active'));
-  $$('.nav-item').forEach((n) => n.classList.remove('active'));
+  $$('.nav-item').forEach((n) => { n.classList.remove('active'); n.removeAttribute('aria-current'); });
   const pageEl = $(`#page-${page}`);
-  const navEl = $(`[data-page="${page}"]`);
+  // A report belongs to the history section, so History stays marked.
+  const navEl = $(`.nav-item[data-page="${page === 'scan-detail' ? 'history' : page}"]`);
   if (pageEl) pageEl.classList.add('active');
-  if (navEl) navEl.classList.add('active');
+  if (navEl) { navEl.classList.add('active'); navEl.setAttribute('aria-current', 'page'); }
+  window.scrollTo(0, 0);
   if (page === 'dashboard') loadDashboard();
   if (page === 'history') loadHistory();
   if (page === 'scan-detail' && data?.id) loadScanDetail(data.id);
 }
 
+function navigateTo(page, data) {
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (document.startViewTransition && !reduce) document.startViewTransition(() => showPage(page, data));
+  else showPage(page, data);
+}
+
 $$('.nav-item').forEach((item) => {
   item.addEventListener('click', (e) => { e.preventDefault(); navigateTo(item.dataset.page); });
 });
+$('#brand-link').addEventListener('click', (e) => { e.preventDefault(); navigateTo('dashboard'); });
 
 async function api(method, path, body) {
   const opts = { method, headers: { 'Content-Type': 'application/json' } };
@@ -51,48 +62,108 @@ async function api(method, path, body) {
   return resp.json();
 }
 
+// ── Formatting helpers ────────────────────────────────────────────────────
+
 function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  if (str == null) return '';
+  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function toDate(dateStr) {
+  return new Date(dateStr + (dateStr.includes('Z') || dateStr.includes('+') ? '' : 'Z'));
 }
 
 function formatDate(dateStr) {
   if (!dateStr) return '—';
-  const d = new Date(dateStr + (dateStr.includes('Z') || dateStr.includes('+') ? '' : 'Z'));
-  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) +
-    ' ' + d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+  const d = toDate(dateStr);
+  return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) +
+    ', ' + d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatTime(dateStr) {
+  if (!dateStr) return '—';
+  return toDate(dateStr).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function cap(s) {
+  s = String(s || '');
+  return s ? s[0].toUpperCase() + s.slice(1) : '';
+}
+
+function plural(n, one, many = one + 's') {
+  return `${n} ${n === 1 ? one : many}`;
 }
 
 function severityBadge(severity) {
-  return `<span class="badge badge-${severity}">${severity}</span>`;
+  return `<span class="badge badge-${escapeHtml(severity)}">${escapeHtml(cap(severity))}</span>`;
 }
 
 function statusBadge(status) {
-  return `<span class="badge badge-${status}">${status}</span>`;
+  return `<span class="badge badge-${escapeHtml(status)}">${escapeHtml(cap(status))}</span>`;
 }
 
 function riskPill(score, level) {
-  if (score == null) return '<span class="risk-score-pill" style="background:var(--bg-elevated);color:var(--text-muted)">—</span>';
-  const colors = {
-    critical: 'rgba(255,0,60,0.12);color:var(--sev-critical)',
-    high: 'rgba(255,102,0,0.12);color:var(--sev-high)',
-    medium: 'rgba(255,176,0,0.12);color:var(--sev-medium)',
-    low: 'rgba(0,191,255,0.12);color:var(--sev-low)',
-    info: 'rgba(51,119,51,0.12);color:var(--sev-info)',
-  };
-  return `<span class="risk-score-pill" style="background:${colors[level] || colors.info}">${Math.round(score)}/100</span>`;
+  if (score == null) return '<span class="risk">—</span>';
+  return `<span class="risk" title="Risk level: ${escapeHtml(level || 'info')}"><span class="sev-mark sev-${escapeHtml(level || 'info')}" aria-hidden="true"></span><span>${Math.round(score)}<span class="unit">/100</span></span></span>`;
 }
 
 function truncateUrl(url, maxLen = 50) {
   if (!url) return '';
   try {
     const u = new URL(url);
-    const display = u.hostname + u.pathname;
+    const display = u.hostname + (u.port ? ':' + u.port : '') + u.pathname;
     return display.length > maxLen ? display.slice(0, maxLen) + '…' : display;
   } catch {
     return url.length > maxLen ? url.slice(0, maxLen) + '…' : url;
   }
 }
+
+const ACRONYMS = new Set(['ai', 'api', 'cors', 'csrf', 'dom', 'http', 'idor', 'jwt', 'sql', 'ssrf', 'ssti', 'url', 'xss', 'xxe']);
+
+// "sql_injection" → "SQL injection", "ai_payloads" → "AI payloads".
+function formatStage(stage) {
+  const words = (stage || '').replace(/_/g, ' ').split(' ');
+  return cap(words.map((w) => (ACRONYMS.has(w.toLowerCase()) ? w.toUpperCase() : w)).join(' '));
+}
+
+function formatCatName(cat) {
+  return formatStage(cat);
+}
+
+// One report section: a mono label and heading pinned in the left rail on
+// wide screens, content on the right. Numbering comes from a CSS counter.
+function section(label, title, note, body) {
+  return `
+    <section class="sec">
+      <div class="wrap split">
+        <header class="split-head">
+          <p class="sec-label" aria-hidden="true">${label}</p>
+          <h2 class="sec-title">${title}</h2>
+          ${note ? `<p class="sec-note">${note}</p>` : ''}
+        </header>
+        <div class="split-body">${body}</div>
+      </div>
+    </section>`;
+}
+
+// Report sections render at different times; alternate the Mist band across
+// whichever ones exist, in page order.
+function stripeSections() {
+  $$('#page-scan-detail .sec').forEach((s, i) => s.classList.toggle('band', i % 2 === 1));
+}
+
+function scanRow(s, { withCount = false } = {}) {
+  return `
+    <button type="button" class="scan-list-item" onclick="navigateTo('scan-detail', { id: '${s.id}' })">
+      <span class="scan-list-url">${escapeHtml(truncateUrl(s.url, 80))}</span>
+      <span class="scan-list-cell">${statusBadge(s.status)}</span>
+      <span class="scan-list-cell">${riskPill(s.risk_score, s.risk_level)}</span>
+      ${withCount ? `<span class="scan-list-cell cell-count">${s.vulnerability_count || 0}</span>` : ''}
+      <span class="scan-list-cell cell-date">${formatDate(s.created_at)}</span>
+    </button>`;
+}
+
+// ── Dashboard ─────────────────────────────────────────────────────────────
 
 async function loadDashboard() {
   try {
@@ -102,51 +173,48 @@ async function loadDashboard() {
     ]);
     $('#stat-total-scans').textContent = stats.total_scans || 0;
     $('#stat-total-vulns').textContent = stats.total_vulnerabilities || 0;
-    $('#stat-avg-risk').textContent = stats.avg_risk_score ? Math.round(stats.avg_risk_score) + '/100' : '—';
+    $('#stat-avg-risk').innerHTML = stats.avg_risk_score ? `${Math.round(stats.avg_risk_score)}<span class="unit">/100</span>` : '—';
     $('#stat-critical-count').textContent = stats.critical_count || 0;
 
     const recentList = $('#recent-scans-list');
     if (!activity.recent_scans || activity.recent_scans.length === 0) {
-      recentList.innerHTML = '<div class="empty-state">No scans yet. Start your first scan!</div>';
+      recentList.innerHTML = `<div class="empty-state">No scans yet.<button type="button" class="link-btn" onclick="navigateTo('new-scan')">Start a scan</button></div>`;
     } else {
-      recentList.innerHTML = activity.recent_scans.map((s) => `
-        <div class="scan-list-item" onclick="navigateTo('scan-detail', { id: '${s.id}' })">
-          <div class="scan-list-url">${escapeHtml(truncateUrl(s.url))}</div>
-          <div class="scan-list-meta">
-            ${statusBadge(s.status)}
-            ${riskPill(s.risk_score, s.risk_level)}
-            <span>${formatDate(s.created_at)}</span>
-          </div>
-        </div>
-      `).join('');
+      recentList.innerHTML = activity.recent_scans.map((s) => scanRow(s)).join('');
     }
 
     const breakdown = $('#vuln-breakdown');
     const sevCounts = [
-      { label: 'Critical', count: stats.critical_count || 0, color: 'var(--sev-critical)' },
-      { label: 'High', count: stats.high_count || 0, color: 'var(--sev-high)' },
-      { label: 'Medium', count: stats.medium_count || 0, color: 'var(--sev-medium)' },
-      { label: 'Low', count: stats.low_count || 0, color: 'var(--sev-low)' },
+      { key: 'critical', label: 'Critical', count: stats.critical_count || 0 },
+      { key: 'high', label: 'High', count: stats.high_count || 0 },
+      { key: 'medium', label: 'Medium', count: stats.medium_count || 0 },
+      { key: 'low', label: 'Low', count: stats.low_count || 0 },
     ];
     const maxCount = Math.max(...sevCounts.map((s) => s.count), 1);
+    const total = sevCounts.reduce((sum, s) => sum + s.count, 0);
 
-    if (stats.total_vulnerabilities === 0) {
-      breakdown.innerHTML = '<div class="empty-state">No vulnerabilities found yet.</div>';
+    if (total === 0) {
+      breakdown.innerHTML = '<div class="empty-state">No vulnerabilities recorded yet.</div>';
     } else {
-      breakdown.innerHTML = sevCounts.map((s) => `
-        <div class="vuln-bar-item">
-          <span class="vuln-bar-label">${s.label}</span>
-          <div class="vuln-bar-track">
-            <div class="vuln-bar-fill" style="width:${(s.count / maxCount) * 100}%;background:${s.color}"></div>
-          </div>
-          <span class="vuln-bar-count" style="color:${s.color}">${s.count}</span>
-        </div>
-      `).join('');
+      breakdown.innerHTML = `
+        <ul class="sev-chart">
+          ${sevCounts.map((s) => `
+            <li class="sev-row" tabindex="0" data-tip="${s.label}: ${plural(s.count, 'vulnerability', 'vulnerabilities')}, ${Math.round((s.count / total) * 100)}% of ${total}">
+              <span class="sev-row-label"><span class="sev-mark sev-${s.key}" aria-hidden="true"></span>${s.label}</span>
+              <span class="sev-row-track">
+                ${s.count ? `<span class="sev-row-bar" style="--v:${s.count / maxCount};background:var(--sev-${s.key})"></span>` : ''}
+                <span class="sev-row-value">${s.count}</span>
+              </span>
+            </li>`).join('')}
+        </ul>
+        ${stats.hardening_count ? `<p class="sev-note">Not counted here: ${plural(stats.hardening_count, 'hardening gap')}.</p>` : ''}`;
     }
   } catch (err) {
     console.error('Dashboard load failed:', err);
   }
 }
+
+// ── New scan ──────────────────────────────────────────────────────────────
 
 $('#btn-start-scan').addEventListener('click', startScan);
 $('#scan-url-input').addEventListener('keydown', (e) => {
@@ -163,7 +231,7 @@ async function startScan() {
   const authorized = $('#opt-authorized') ? $('#opt-authorized').checked : false;
 
   if (useAi && !authorized) {
-    alert('AI/autonomous modes require you to confirm authorization. Tick "I am authorized to test this target".');
+    alert('Hybrid and agent modes need you to confirm authorisation. Tick "I am authorised to test this target".');
     return;
   }
 
@@ -184,7 +252,7 @@ async function startScan() {
 
   const btn = $('#btn-start-scan');
   btn.disabled = true;
-  btn.innerHTML = `<span class="pulse-dot"></span> Scanning…`;
+  btn.innerHTML = '<span class="pulse-dot" aria-hidden="true"></span> Starting…';
 
   try {
     const scan = await api('POST', '/scans', { url, options, mode, useAi, authorized });
@@ -195,15 +263,17 @@ async function startScan() {
     $('#scan-progress-bar').style.width = '0%';
     $('#scan-progress-percent').textContent = '0%';
     $('#scan-status-text').textContent = 'Scanning…';
-    $('#scan-stage-text').textContent = 'Initializing…';
+    $('#scan-stage-text').textContent = 'Starting…';
     $('#scan-live-events').innerHTML = '';
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    progressCard.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
 
     startPolling(scan.id);
   } catch (err) {
     alert('Failed to start scan: ' + err.message);
   } finally {
     btn.disabled = false;
-    btn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg> Start Scan';
+    btn.textContent = 'Start scan';
   }
 }
 
@@ -224,7 +294,7 @@ function startPolling(scanId) {
         for (const e of newEvents) {
           const div = document.createElement('div');
           div.className = `live-event ${e.event_type}`;
-          div.textContent = `[${e.stage}] ${e.title}`;
+          div.textContent = `${formatStage(e.stage)} · ${e.title}`;
           container.prepend(div);
         }
         lastEventCount = events.length;
@@ -235,7 +305,7 @@ function startPolling(scanId) {
 
       if (['completed', 'incomplete', 'cancelled', 'failed'].includes(status.status)) {
         stopPolling();
-        const labels = { completed: 'Scan Complete!', incomplete: 'Scan Incomplete — coverage limited', cancelled: 'Scan Cancelled', failed: 'Scan Failed' };
+        const labels = { completed: 'Scan complete', incomplete: 'Scan incomplete: coverage is limited', cancelled: 'Scan cancelled', failed: 'Scan failed' };
         $('#scan-status-text').textContent = labels[status.status];
         if (status.status === 'completed') {
           $('#scan-progress-bar').style.width = '100%';
@@ -258,33 +328,65 @@ function stopPolling() {
   }
 }
 
-function formatStage(stage) {
-  return (stage || '').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-}
+// ── History ───────────────────────────────────────────────────────────────
 
 async function loadHistory() {
   const container = $('#history-list');
   container.innerHTML = '<div class="empty-state">Loading…</div>';
   try {
-    const { scans, total } = await api('GET', '/scans?limit=50');
+    const { scans } = await api('GET', '/scans?limit=50');
     if (!scans || scans.length === 0) {
-      container.innerHTML = '<div class="empty-state">No scans yet. Run your first scan!</div>';
+      container.innerHTML = `<div class="empty-state">No scans yet.<button type="button" class="link-btn" onclick="navigateTo('new-scan')">Start a scan</button></div>`;
       return;
     }
-    container.innerHTML = scans.map((s) => `
-      <div class="scan-list-item" onclick="navigateTo('scan-detail', { id: '${s.id}' })">
-        <div class="scan-list-url">${escapeHtml(truncateUrl(s.url, 60))}</div>
-        <div class="scan-list-meta">
-          ${statusBadge(s.status)}
-          ${riskPill(s.risk_score, s.risk_level)}
-          <span>${s.vulnerability_count} vulns</span>
-          <span>${formatDate(s.created_at)}</span>
-        </div>
-      </div>
-    `).join('');
+    container.innerHTML = `
+      <div class="scan-list-head" aria-hidden="true"><span>Target</span><span>Status</span><span>Risk</span><span>Vulnerabilities</span><span>Started</span></div>
+      ${scans.map((s) => scanRow(s, { withCount: true })).join('')}`;
   } catch (err) {
     container.innerHTML = `<div class="empty-state">Failed to load: ${escapeHtml(err.message)}</div>`;
   }
+}
+
+// ── Scan report ───────────────────────────────────────────────────────────
+
+function renderScanHeader(scan, vulnCount, hardeningCount) {
+  let host = scan.url;
+  let rest = '';
+  try {
+    const u = new URL(scan.url);
+    host = u.host;
+    rest = u.pathname + u.search;
+  } catch {}
+
+  const sevParts = [
+    ['critical', scan.critical_count], ['high', scan.high_count],
+    ['medium', scan.medium_count], ['low', scan.low_count],
+  ].filter(([, n]) => n);
+
+  const lead = scan.executive_summary
+    ? `<p class="detail-lead">${escapeHtml(scan.executive_summary)}</p>`
+    : `<p class="detail-lead detail-lead-muted">${cap(escapeHtml(scan.mode || 'deterministic'))} scan: ${plural(vulnCount, 'vulnerability', 'vulnerabilities')} and ${plural(hardeningCount, 'hardening gap')}.${scan.status === 'incomplete' ? ' Coverage is incomplete.' : ''}</p>`;
+
+  return `
+    <p class="sec-label" aria-hidden="true">Scan report</p>
+    <h1 class="detail-title">${escapeHtml(host)}${rest && rest !== '/' ? `<span class="path">${escapeHtml(rest)}</span>` : ''}</h1>
+    ${lead}
+    <dl class="facts">
+      <div class="fact"><dt>Risk score</dt><dd>${scan.risk_score != null ? `${Math.round(scan.risk_score)}<span class="unit">/100</span>` : '—'}</dd></div>
+      <div class="fact"><dt>Vulnerabilities</dt><dd>${scan.vulnerability_count || 0}</dd></div>
+      <div class="fact"><dt><span class="sev-mark sev-critical" aria-hidden="true"></span>Critical</dt><dd>${scan.critical_count || 0}</dd></div>
+      <div class="fact"><dt>Hardening gaps</dt><dd>${scan.hardening_count || 0}</dd></div>
+    </dl>
+    <dl class="meta-row">
+      <div><dt>Status</dt><dd>${statusBadge(scan.status)}</dd></div>
+      ${sevParts.length ? `<div><dt>Severity</dt><dd>${sevParts.map(([k, n]) => `<span class="badge badge-${k}">${n} ${k}</span>`).join('')}</dd></div>` : ''}
+      ${scan.prompt_injection_count ? `<div><dt>Prompt injection</dt><dd><span class="badge badge-critical">${scan.prompt_injection_count} confirmed</span></dd></div>` : ''}
+      <div><dt>Mode</dt><dd>${escapeHtml(cap(scan.mode || 'deterministic'))}${scan.use_ai ? ' · AI' : ''}</dd></div>
+      ${scan.llm_model ? `<div><dt>Model</dt><dd>${escapeHtml(scan.llm_model)}</dd></div>` : ''}
+      <div><dt>Started</dt><dd>${formatDate(scan.created_at)}</dd></div>
+      <div><dt>Finished</dt><dd>${formatDate(scan.completed_at)}</dd></div>
+      <div><dt>Target</dt><dd>${escapeHtml(scan.url)}</dd></div>
+    </dl>`;
 }
 
 async function loadScanDetail(scanId) {
@@ -309,107 +411,47 @@ async function loadScanDetail(scanId) {
     const vulnList = (vulnerabilities || []).filter((v) => v.kind !== 'hardening');
     const hardeningList = (vulnerabilities || []).filter((v) => v.kind === 'hardening');
 
-    infoContainer.innerHTML = `
-      <div class="detail-info-grid">
-        <div class="detail-info-item">
-          <div class="detail-info-label">Target URL</div>
-          <div class="detail-info-value mono">${escapeHtml(scan.url)}</div>
-        </div>
-        <div class="detail-info-item">
-          <div class="detail-info-label">Status</div>
-          <div class="detail-info-value">${statusBadge(scan.status)}</div>
-        </div>
-        <div class="detail-info-item">
-          <div class="detail-info-label">Risk Score</div>
-          <div class="detail-info-value">${riskPill(scan.risk_score, scan.risk_level)}</div>
-        </div>
-        <div class="detail-info-item">
-          <div class="detail-info-label">Vulnerabilities</div>
-          <div class="detail-info-value">${scan.vulnerability_count || 0}</div>
-        </div>
-        <div class="detail-info-item">
-          <div class="detail-info-label">Scanned</div>
-          <div class="detail-info-value" style="font-size:0.8rem">${formatDate(scan.created_at)}</div>
-        </div>
-        <div class="detail-info-item">
-          <div class="detail-info-label">Completed</div>
-          <div class="detail-info-value" style="font-size:0.8rem">${formatDate(scan.completed_at)}</div>
-        </div>
-        <div class="detail-info-item">
-          <div class="detail-info-label">Scan Mode</div>
-          <div class="detail-info-value">
-            <span class="badge badge-info">${escapeHtml(scan.mode || 'deterministic')}</span>
-            ${scan.use_ai ? '<span class="badge badge-medium">AI</span>' : ''}
-          </div>
-        </div>
-        ${scan.llm_model ? `
-        <div class="detail-info-item">
-          <div class="detail-info-label">Model</div>
-          <div class="detail-info-value" style="font-size:0.8rem">${escapeHtml(scan.llm_model)}</div>
-        </div>` : ''}
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-        ${scan.critical_count ? `<span class="badge badge-critical">${scan.critical_count} Critical</span>` : ''}
-        ${scan.high_count ? `<span class="badge badge-high">${scan.high_count} High</span>` : ''}
-        ${scan.medium_count ? `<span class="badge badge-medium">${scan.medium_count} Medium</span>` : ''}
-        ${scan.low_count ? `<span class="badge badge-low">${scan.low_count} Low</span>` : ''}
-        ${scan.hardening_count ? `<span class="badge badge-info">${scan.hardening_count} Hardening</span>` : ''}
-        ${scan.prompt_injection_count ? `<span class="badge badge-critical">${scan.prompt_injection_count} Prompt-Injection</span>` : ''}
-      </div>
-      ${scan.executive_summary ? `
-      <div class="card exec-summary-card" style="margin-bottom:16px">
-        <div class="card-body">
-          <h2 style="font-size:0.85rem;font-weight:700;margin:0 0 10px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em">Executive Summary</h2>
-          <div class="vuln-section-content">${escapeHtml(scan.executive_summary)}</div>
-        </div>
-      </div>` : ''}
-    `;
+    infoContainer.innerHTML = renderScanHeader(scan, vulnList.length, hardeningList.length);
 
-    if (vulnList.length > 0) {
-      vulnsContainer.innerHTML = `
-        <h2 style="font-size:0.85rem;font-weight:700;margin:22px 0 14px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em">
-          Vulnerabilities (${vulnList.length})
-        </h2>
-        ${vulnList.map((v, i) => renderVulnCard(v, i)).join('')}
-        ${hardeningList.length > 0 ? `
-          <h2 style="font-size:0.85rem;font-weight:700;margin:22px 0 14px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em">
-            Hardening Gaps (${hardeningList.length})
-          </h2>
-          ${hardeningList.map((v, i) => renderVulnCard(v, i + vulnList.length)).join('')}
-        ` : ''}
-      `;
-    } else {
-      vulnsContainer.innerHTML = `
-        <div class="card" style="margin-top:22px">
-          <div class="card-body">
-            <div class="empty-state" style="color:${scan.status === 'completed' ? 'var(--success)' : 'var(--warning)'}">${scan.status === 'completed' ? 'No vulnerabilities found in the tested surfaces.' : `No findings recorded — scan ${escapeHtml(scan.status || 'status unknown')}; coverage is incomplete.`}</div>
-            ${hardeningList.length > 0 ? `
-              <h2 style="font-size:0.85rem;font-weight:700;margin:16px 0 10px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em">
-                Hardening Gaps (${hardeningList.length})
-              </h2>
-              ${hardeningList.map((v, i) => renderVulnCard(v, i)).join('')}
-            ` : ''}
-          </div>
-        </div>
-      `;
-    }
+    const emptyNote = scan.status === 'completed'
+      ? 'No vulnerabilities found in the tested surfaces.'
+      : `No findings recorded. The scan is ${escapeHtml(scan.status || 'in an unknown state')}, so coverage is incomplete.`;
+    const hardeningBlock = hardeningList.length > 0 ? `
+      <div class="hardening-head">
+        <h3>${plural(hardeningList.length, 'hardening gap')}</h3>
+        <p>Missing defences rather than exploitable flaws.</p>
+      </div>
+      <div class="disclosure-list">${hardeningList.map((v, i) => renderVulnCard(v, i + vulnList.length)).join('')}</div>` : '';
+
+    vulnsContainer.innerHTML = section(
+      'Findings',
+      vulnList.length ? plural(vulnList.length, 'vulnerability', 'vulnerabilities') : 'No vulnerabilities',
+      vulnList.length ? 'Open a finding for its evidence, payload and fix.' : '',
+      `${vulnList.length
+        ? `<div class="disclosure-list">${vulnList.map((v, i) => renderVulnCard(v, i)).join('')}</div>`
+        : `<p class="empty-state">${emptyNote}</p>`}
+       ${hardeningBlock}`,
+    );
 
     if (events && events.length > 0) {
-      eventsContainer.innerHTML = `
-        <div class="events-section">
-          <h2>Scan Timeline (${events.length} events)</h2>
-          <div class="events-timeline">
-            ${events.map((e) => `
-              <div class="event-item ${e.event_type}">
-                <div class="event-title">${escapeHtml(e.title)}</div>
-                <div class="event-desc">${escapeHtml(e.description)}</div>
-                <div class="event-time">${e.stage} · ${formatDate(e.timestamp)}</div>
+      eventsContainer.innerHTML = section(
+        'Timeline',
+        plural(events.length, 'event'),
+        'Everything the scanner logged, in order.',
+        `<ol class="timeline">
+          ${events.map((e) => `
+            <li class="event-item ${escapeHtml(e.event_type)}">
+              <span class="event-time">${formatTime(e.timestamp)}</span>
+              <div class="event-main">
+                <div class="event-title"><span class="sev-mark" aria-hidden="true"></span>${escapeHtml(e.title)}</div>
+                ${e.description ? `<div class="event-desc">${escapeHtml(e.description)}</div>` : ''}
+                <div class="event-stage">${escapeHtml(formatStage(e.stage))}${['warning', 'error', 'finding', 'agent_finding'].includes(e.event_type) ? ` · ${escapeHtml(formatStage(e.event_type))}` : ''}</div>
               </div>
-            `).join('')}
-          </div>
-        </div>
-      `;
+            </li>`).join('')}
+        </ol>`,
+      );
     }
+    stripeSections();
 
     if (['completed', 'incomplete'].includes(scan.status) && vulnerabilities && vulnerabilities.length > 0) {
       loadPayloads(scanId, payloadsContainer);
@@ -440,135 +482,97 @@ async function loadAiPanels(scanId, scan, containers) {
 
     if (containers.promptInjection && pi.tests && pi.tests.length > 0) {
       const detected = pi.tests.filter((t) => t.detected).length;
-      containers.promptInjection.innerHTML = `
-        <div class="ai-panel card">
-          <div class="card-body">
-            <h2 class="ai-panel-title">🧪 Prompt-Injection Tests (${pi.tests.length})</h2>
-            <div class="ai-panel-subtitle">${detected} confirmed · target-side instruction-hijack checks</div>
-            <table class="ai-table">
-              <thead><tr><th>Endpoint</th><th>Technique</th><th>Detected</th></tr></thead>
-              <tbody>
-                ${pi.tests.map((t) => `
-                  <tr>
-                    <td class="mono">${escapeHtml(truncateUrl(t.endpoint, 60))}</td>
-                    <td>${escapeHtml(t.technique)}</td>
-                    <td>${t.detected ? '<span class="badge badge-critical">YES</span>' : '<span class="badge badge-info">no</span>'}</td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      `;
+      containers.promptInjection.innerHTML = section(
+        'Prompt injection',
+        `${detected} of ${plural(pi.tests.length, 'test')} confirmed`,
+        'Checks for instructions that hijack an AI feature on the target.',
+        `<div class="table-wrap">
+          <table class="ai-table">
+            <thead><tr><th>Endpoint</th><th>Technique</th><th>Result</th></tr></thead>
+            <tbody>
+              ${pi.tests.map((t) => `
+                <tr>
+                  <td class="mono">${escapeHtml(truncateUrl(t.endpoint, 60))}</td>
+                  <td>${escapeHtml(t.technique)}</td>
+                  <td>${t.detected ? '<span class="badge badge-critical">Confirmed</span>' : '<span class="badge badge-info">Not detected</span>'}</td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>`,
+      );
     }
 
     if (containers.agent && agent.steps && agent.steps.length > 0) {
-      containers.agent.innerHTML = `
-        <div class="ai-panel card">
-          <div class="card-body">
-            <h2 class="ai-panel-title">🧭 Agent Action Trace (${agent.steps.length} steps)</h2>
-            <div class="ai-panel-subtitle">Autonomous plan → act → observe history</div>
-            <div class="agent-trace">
-              ${agent.steps.map((s) => `
-                <div class="agent-step ${s.injection_flagged ? 'flagged' : ''}">
-                  <span class="agent-step-no">#${s.step_no}</span>
-                  <span class="agent-step-action">${escapeHtml(s.action)}</span>
-                  ${s.injection_flagged ? '<span class="badge badge-critical">injection blocked</span>' : ''}
-                </div>
-              `).join('')}
-            </div>
-          </div>
-        </div>
-      `;
+      const blocked = agent.steps.filter((s) => s.injection_flagged).length;
+      containers.agent.innerHTML = section(
+        'Agent trace',
+        plural(agent.steps.length, 'step'),
+        `Each action the AI agent took, in order.${blocked ? ` ${plural(blocked, 'injection attempt')} blocked.` : ''}`,
+        `<ol class="agent-trace">
+          ${agent.steps.map((s) => `
+            <li class="agent-step ${s.injection_flagged ? 'flagged' : ''}">
+              <span class="agent-step-no">${String(s.step_no).padStart(2, '0')}</span>
+              <span class="agent-step-action">${escapeHtml(s.action)}</span>
+              ${s.injection_flagged ? '<span class="badge badge-critical">Injection blocked</span>' : '<span></span>'}
+            </li>`).join('')}
+        </ol>`,
+      );
     }
 
     if (containers.aiPayloads && ai.ai_payloads && ai.ai_payloads.length > 0) {
-      containers.aiPayloads.innerHTML = `
-        <div class="ai-panel card">
-          <div class="card-body">
-            <h2 class="ai-panel-title">🤖 AI-Generated Payloads (${ai.ai_payloads.length})</h2>
-            <div class="ai-panel-subtitle">Payloads written by the model for this target</div>
-            ${ai.ai_payloads.map((p) => `
-              <div class="ai-payload-item">
-                <div class="ai-payload-head">
-                  <span class="badge badge-info">${escapeHtml(p.vuln_type)}</span>
-                  ${p.model ? `<span class="ai-payload-model">${escapeHtml(p.model)}</span>` : ''}
-                </div>
-                <pre class="payload-code">${escapeHtml(p.payload)}</pre>
-                ${p.rationale ? `<div class="payload-desc">${escapeHtml(p.rationale)}</div>` : ''}
+      const groups = {};
+      for (const p of ai.ai_payloads) (groups[p.vuln_type || 'other'] ||= []).push(p);
+      containers.aiPayloads.innerHTML = section(
+        'AI payloads',
+        `${ai.ai_payloads.length} written by the model`,
+        'Payloads the model wrote for this target, grouped by vulnerability type.',
+        `<div class="disclosure-list">
+          ${Object.entries(groups).map(([type, list], gi) => `
+            <details class="disclosure">
+              <summary>
+                <span class="summary-main"><span class="summary-title">${escapeHtml(formatCatName(type))}</span></span>
+                <span class="summary-side"><span class="summary-meta">${plural(list.length, 'payload')}</span><span class="chev" aria-hidden="true"></span></span>
+              </summary>
+              <div class="disclosure-body payload-list">
+                ${list.map((p, pi) => renderPayloadBlock(`ai-${gi}-${pi}`, p.payload, p.model ? escapeHtml(p.model) : '', p.rationale ? `<div class="payload-desc">${escapeHtml(p.rationale)}</div>` : '')).join('')}
               </div>
-            `).join('')}
-          </div>
-        </div>
-      `;
+            </details>`).join('')}
+        </div>`,
+      );
     }
+    stripeSections();
   } catch (err) {
     console.error('Failed to load AI panels:', err);
   }
 }
 
 function renderVulnCard(v, index) {
+  const field = (label, html, cls = '') => `<div class="vuln-field ${cls}"><dt>${label}</dt><dd>${html}</dd></div>`;
   return `
-    <div class="vuln-card" id="vuln-${index}">
-      <div class="vuln-card-header" onclick="toggleVuln(${index})">
-        <div class="vuln-sev-bar ${v.severity}"></div>
-        <div class="vuln-card-info">
-          <div class="vuln-card-title">${escapeHtml(v.title)}</div>
-          <div class="vuln-card-endpoint">${escapeHtml(v.affected_endpoint)}</div>
-        </div>
-        <div class="vuln-card-badges">
-          ${severityBadge(v.severity)}
-          ${v.kind === 'hardening' ? '<span class="badge badge-info">Hardening</span>' : ''}
-          ${v.cvss_score != null ? `<span class="badge badge-info">CVSS ${v.cvss_score}</span>` : ''}
-        </div>
-      </div>
-      <div class="vuln-card-body">
-        <div class="vuln-section">
-          <div class="vuln-section-title">Description</div>
-          <div class="vuln-section-content">${escapeHtml(v.description)}</div>
-        </div>
-        ${v.payload ? `
-          <div class="vuln-section">
-            <div class="vuln-section-title">Payload</div>
-            <div class="vuln-payload">${escapeHtml(v.payload)}</div>
-          </div>
-        ` : ''}
-        ${v.evidence ? `
-          <div class="vuln-section">
-            <div class="vuln-section-title">Evidence</div>
-            <div class="vuln-evidence">${escapeHtml(v.evidence)}</div>
-          </div>
-        ` : ''}
-        ${v.ai_explanation ? `
-          <div class="vuln-section">
-            <div class="vuln-section-title">Detailed Analysis</div>
-            <div class="vuln-section-content">${escapeHtml(v.ai_explanation)}</div>
-          </div>
-        ` : ''}
-        ${v.exploitation ? `
-          <div class="vuln-section">
-            <div class="vuln-section-title">Possible Exploit</div>
-            <div class="vuln-section-content">${escapeHtml(v.exploitation)}</div>
-          </div>
-        ` : ''}
-        ${v.affected_endpoint ? `
-          <div class="vuln-section">
-            <div class="vuln-section-title">Affected Endpoint</div>
-            <div class="vuln-section-content">${escapeHtml(v.affected_endpoint)}</div>
-          </div>
-        ` : ''}
-        <div class="vuln-section">
-          <div class="vuln-section-title">Remediation</div>
-          <div class="vuln-remediation">${escapeHtml(v.remediation)}</div>
-        </div>
-      </div>
-    </div>
+    <details class="disclosure vuln-card" id="vuln-${index}" data-sev="${escapeHtml(v.severity)}">
+      <summary class="vuln-card-header">
+        <span class="summary-main">
+          <span class="summary-title">${escapeHtml(v.title)}</span>
+          ${v.affected_endpoint ? `<span class="vuln-card-endpoint">${escapeHtml(v.affected_endpoint)}</span>` : ''}
+        </span>
+        <span class="summary-side">
+          <span class="summary-meta">
+            ${severityBadge(v.severity)}
+            ${v.cvss_score != null ? `<span>CVSS ${escapeHtml(v.cvss_score)}</span>` : ''}
+          </span>
+          <span class="chev" aria-hidden="true"></span>
+        </span>
+      </summary>
+      <dl class="disclosure-body vuln-fields">
+        ${field('Description', escapeHtml(v.description))}
+        ${v.payload ? field('Payload', `<code class="code">${escapeHtml(v.payload)}</code>`) : ''}
+        ${v.evidence ? field('Evidence', `<code class="code">${escapeHtml(v.evidence)}</code>`) : ''}
+        ${v.ai_explanation ? field('Detailed analysis', escapeHtml(v.ai_explanation)) : ''}
+        ${v.exploitation ? field('Possible exploit', escapeHtml(v.exploitation)) : ''}
+        ${field('Remediation', escapeHtml(v.remediation), 'vuln-field-fix')}
+      </dl>
+    </details>
   `;
-}
-
-function toggleVuln(index) {
-  const card = $(`#vuln-${index}`);
-  if (card) card.classList.toggle('open');
 }
 
 function startDetailPolling(scanId) {
@@ -589,19 +593,18 @@ async function loadPayloads(scanId, container) {
     const data = await api('GET', `/scans/${scanId}/payloads`);
     if (!data.payload_sets || data.payload_sets.length === 0) {
       container.innerHTML = '';
+      stripeSections();
       return;
     }
-    container.innerHTML = `
-      <div class="payloads-section">
-        <div class="payloads-header">
-          <h2>Test Payloads (${data.total_payloads})</h2>
-          <span class="payloads-subtitle">Categorized payloads for authorized security testing</span>
-        </div>
-        <div class="payload-sets" id="payload-sets">
-          ${data.payload_sets.map((set, si) => renderPayloadSet(set, si)).join('')}
-        </div>
-      </div>
-    `;
+    container.innerHTML = section(
+      'Test payloads',
+      `${data.total_payloads} payloads in ${plural(data.payload_sets.length, 'set')}`,
+      'Follow-up payloads for each detected issue, for authorised manual testing.',
+      `<div class="disclosure-list" id="payload-sets">
+        ${data.payload_sets.map((set, si) => renderPayloadSet(set, si)).join('')}
+      </div>`,
+    );
+    stripeSections();
   } catch (err) {
     console.error('Failed to load payloads:', err);
   }
@@ -612,25 +615,24 @@ function renderPayloadSet(set, setIndex) {
   const catKeys = Object.keys(categories);
   const severityClass = (set.detected_severity || [])[0] || 'medium';
   return `
-    <div class="payload-set card" id="payload-set-${setIndex}">
-      <div class="payload-set-header" onclick="togglePayloadSet(${setIndex})">
-        <div class="payload-set-info">
-          <div class="payload-set-title">
-            <span class="payload-set-icon">${getVulnIcon(set.vulnerability)}</span>
-            ${escapeHtml(set.name)}
-          </div>
-          <div class="payload-set-meta">
-            <span class="badge badge-${severityClass}">${set.detected_instances} detected</span>
-            <span class="payload-count">${set.total_payloads} payloads</span>
-          </div>
-        </div>
-        <svg class="payload-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"></polyline></svg>
-      </div>
-      <div class="payload-set-body">
+    <details class="disclosure payload-set" id="payload-set-${setIndex}">
+      <summary class="payload-set-header">
+        <span class="summary-main">
+          <span class="summary-title">${escapeHtml(set.name)}</span>
+        </span>
+        <span class="summary-side">
+          <span class="summary-meta">
+            <span class="badge badge-${escapeHtml(severityClass)}">${set.detected_instances} detected</span>
+            <span>${plural(set.total_payloads, 'payload')}</span>
+          </span>
+          <span class="chev" aria-hidden="true"></span>
+        </span>
+      </summary>
+      <div class="disclosure-body">
         <div class="payload-cat-tabs">
           ${catKeys.map((cat, i) => `
-            <button class="payload-cat-tab ${i === 0 ? 'active' : ''}" onclick="switchPayloadCat(${setIndex}, '${cat}', this)">
-              ${formatCatName(cat)} <span class="cat-count">${categories[cat].length}</span>
+            <button type="button" class="payload-cat-tab ${i === 0 ? 'active' : ''}" onclick="switchPayloadCat(${setIndex}, '${cat}', this)">
+              ${escapeHtml(formatCatName(cat))}<span class="cat-count">${categories[cat].length}</span>
             </button>
           `).join('')}
         </div>
@@ -640,25 +642,30 @@ function renderPayloadSet(set, setIndex) {
           </div>
         `).join('')}
       </div>
-    </div>
+    </details>
   `;
 }
 
-function renderPayloadItem(p, setIndex, cat, pi) {
-  const id = `p-${setIndex}-${cat}-${pi}`;
+function renderPayloadBlock(id, payload, label, extra = '') {
   return `
     <div class="payload-item">
       <div class="payload-item-header">
-        <span class="payload-type-badge">${escapeHtml(formatCatName(p.type))}</span>
-        <button class="btn-copy" onclick="copyPayload('${id}')" title="Copy payload">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-        </button>
+        <span class="payload-type">${label}</span>
+        <button type="button" class="btn-copy" onclick="copyPayload('${id}')">Copy</button>
       </div>
-      <pre class="payload-code" id="${id}">${escapeHtml(p.payload)}</pre>
-      <div class="payload-desc">${escapeHtml(p.description)}</div>
-      <div class="payload-expected"><strong>Expected:</strong> ${escapeHtml(p.expected_behavior)}</div>
-    </div>
-  `;
+      <pre class="payload-code" id="${id}">${escapeHtml(payload)}</pre>
+      ${extra}
+    </div>`;
+}
+
+function renderPayloadItem(p, setIndex, cat, pi) {
+  return renderPayloadBlock(
+    `p-${setIndex}-${cat}-${pi}`,
+    p.payload,
+    '',
+    `<div class="payload-desc">${escapeHtml(p.description)}</div>
+     <div class="payload-expected"><strong>Expected:</strong> ${escapeHtml(p.expected_behavior)}</div>`,
+  );
 }
 
 function groupPayloadsByType(payloads) {
@@ -668,28 +675,6 @@ function groupPayloadsByType(payloads) {
     groups[p.type].push(p);
   }
   return groups;
-}
-
-function formatCatName(cat) {
-  return (cat || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-}
-
-function getVulnIcon(vuln) {
-  const icons = {
-    xss: '💉', sql_injection: '🗃️', open_redirect: '↗️',
-    cors_misconfiguration: '🌐', command_injection: '⚡',
-    path_traversal: '📂', ssrf: '🔗', csrf: '🔄',
-    header_injection: '📋', missing_security_header: '🔓',
-    weak_security_header: '🔓', info_disclosure: 'ℹ️',
-    http_method_abuse: '🔧', rate_limit_bypass: '⏱️',
-    sensitive_file_disclosure: '📁',
-  };
-  return icons[vuln] || '🔍';
-}
-
-function togglePayloadSet(setIndex) {
-  const el = $(`#payload-set-${setIndex}`);
-  if (el) el.classList.toggle('open');
 }
 
 function switchPayloadCat(setIndex, cat, btn) {
@@ -707,12 +692,13 @@ function copyPayload(id) {
   if (!el) return;
   navigator.clipboard.writeText(el.textContent).then(() => {
     const btn = el.parentElement.querySelector('.btn-copy');
-    if (btn) {
-      btn.innerHTML = '✓';
-      setTimeout(() => {
-        btn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
-      }, 1500);
-    }
+    if (!btn) return;
+    btn.textContent = 'Copied';
+    btn.dataset.copied = '';
+    setTimeout(() => {
+      btn.textContent = 'Copy';
+      delete btn.dataset.copied;
+    }, 1500);
   });
 }
 
@@ -780,215 +766,58 @@ $('#btn-back-from-detail').addEventListener('click', () => {
   navigateTo('history');
 });
 
-const MatrixRain = {
-  canvas: null,
-  ctx: null,
-  drops: [],
-  chars: 'アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ<>/{}[]|&^%$#@!',
-  _frameId: null,
-  _running: false,
+// ── Theme ─────────────────────────────────────────────────────────────────
+// Follows the system until the toggle is used; the choice is saved, and the
+// inline script in <head> applies it before first paint.
 
-  init() {
-    this.canvas = document.getElementById('matrix-canvas');
-    if (!this.canvas) return;
-    this.ctx = this.canvas.getContext('2d');
-    this.resize();
-    window.addEventListener('resize', () => this.resize());
-    const cols = Math.floor(this.canvas.width / 14);
-    this.drops = Array(cols).fill(1).map(() => Math.random() * 100);
-    this._running = true;
-    this.animate();
-  },
-
-  resize() {
-    this.canvas.width = window.innerWidth;
-    this.canvas.height = window.innerHeight;
-  },
-
-  animate() {
-    if (!this._running) return;
-    this.ctx.fillStyle = 'rgba(10, 14, 10, 0.05)';
-    this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
-    this.ctx.font = '14px monospace';
-
-    const cols = this.drops.length;
-    const spacing = this.canvas.width / cols;
-
-    for (let i = 0; i < cols; i++) {
-      const char = this.chars[Math.floor(Math.random() * this.chars.length)];
-      const x = i * spacing;
-      const y = this.drops[i] * 14;
-
-      const brightness = Math.random() > 0.98 ? '#aaffaa' : '#00ff41';
-      this.ctx.fillStyle = brightness;
-      this.ctx.shadowColor = brightness;
-      this.ctx.shadowBlur = brightness === '#aaffaa' ? 8 : 2;
-      this.ctx.fillText(char, x, y);
-      this.ctx.shadowBlur = 0;
-
-      if (y > this.canvas.height && Math.random() > 0.975) {
-        this.drops[i] = 0;
-      }
-      this.drops[i] += 0.5 + Math.random() * 0.5;
-    }
-    this._frameId = requestAnimationFrame(() => this.animate());
-  },
-
-  start() {
-    if (this._running) return;
-    this._running = true;
-    if (this.canvas) {
-      this.canvas.style.opacity = '0.35';
-    }
-    if (this.drops.length === 0) {
-      const cols = Math.floor(this.canvas.width / 14);
-      this.drops = Array(cols).fill(1).map(() => Math.random() * 100);
-    }
-    this.animate();
-  },
-
-  stop() {
-    this._running = false;
-    if (this._frameId) {
-      cancelAnimationFrame(this._frameId);
-      this._frameId = null;
-    }
-    if (this.ctx && this.canvas) {
-      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-      this.canvas.style.opacity = '0';
-    }
-    this.drops = [];
-  }
-};
-
-const ParticleNetwork = {
-  canvas: null,
-  ctx: null,
-  particles: [],
-  mouseX: -1000,
-  mouseY: -1000,
-
-  init() {
-    this.canvas = document.getElementById('particle-canvas');
-    if (!this.canvas) return;
-    this.ctx = this.canvas.getContext('2d');
-    this.resize();
-    window.addEventListener('resize', () => this.resize());
-    window.addEventListener('mousemove', (e) => { this.mouseX = e.clientX; this.mouseY = e.clientY; });
-    this.particles = Array.from({ length: 60 }, () => ({
-      x: Math.random() * this.canvas.width,
-      y: Math.random() * this.canvas.height,
-      vx: (Math.random() - 0.5) * 0.3,
-      vy: (Math.random() - 0.5) * 0.3,
-      r: 1 + Math.random() * 1.5,
-      a: 0.3 + Math.random() * 0.4,
-    }));
-    this.animate();
-  },
-
-  resize() {
-    this.canvas.width = window.innerWidth;
-    this.canvas.height = window.innerHeight;
-  },
-
-  animate() {
-    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-
-    for (const p of this.particles) {
-      p.x += p.vx;
-      p.y += p.vy;
-      if (p.x < 0 || p.x > this.canvas.width) p.vx *= -1;
-      if (p.y < 0 || p.y > this.canvas.height) p.vy *= -1;
-
-      this.ctx.beginPath();
-      this.ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-      this.ctx.fillStyle = `rgba(0, 255, 65, ${p.a})`;
-      this.ctx.fill();
-    }
-
-    for (let i = 0; i < this.particles.length; i++) {
-      for (let j = i + 1; j < this.particles.length; j++) {
-        const dx = this.particles[i].x - this.particles[j].x;
-        const dy = this.particles[i].y - this.particles[j].y;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        if (dist < 120) {
-          const alpha = (1 - dist / 120) * 0.15;
-          this.ctx.beginPath();
-          this.ctx.moveTo(this.particles[i].x, this.particles[i].y);
-          this.ctx.lineTo(this.particles[j].x, this.particles[j].y);
-          this.ctx.strokeStyle = `rgba(0, 255, 65, ${alpha})`;
-          this.ctx.lineWidth = 0.5;
-          this.ctx.stroke();
-        }
-      }
-    }
-
-    requestAnimationFrame(() => this.animate());
-  }
-};
-
-function typeWrite(element, text, speed = 25) {
-  return new Promise((resolve) => {
-    let i = 0;
-    element.textContent = '';
-    function tick() {
-      if (i < text.length) {
-        element.textContent += text[i];
-        i++;
-        setTimeout(tick, speed + Math.random() * speed);
-      } else { resolve(); }
-    }
-    tick();
-  });
+function currentTheme() {
+  return document.documentElement.dataset.theme ||
+    (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 }
 
-async function bootSequence() {
-  const bootLines = [
-    'INITIALIZING SECURITY CONSOLE...',
-    'LOADING PAYLOAD DATABASE...',
-    'STARTING DETERMINISTIC SCAN ENGINE...',
-    'CHECKING AI PROVIDER STATUS...',
-    'PREPARING SCAN INTERFACE...',
-    'SYNCHRONIZING INTERFACE STATE...',
-    'SYSTEM READY.',
-  ];
-
-  for (let i = 0; i < bootLines.length; i++) {
-    const line = document.querySelector(`.boot-line[data-boot="${i + 1}"]`);
-    if (!line) continue;
-    line.classList.add('visible');
-    const textSpan = line.querySelector('.boot-text');
-    if (textSpan) {
-      await typeWrite(textSpan, bootLines[i], 20 + Math.random() * 10);
-    }
-    await new Promise(r => setTimeout(r, 150 + Math.random() * 200));
-  }
-
-  const progressFill = document.getElementById('boot-progress-fill');
-  if (progressFill) {
-    progressFill.style.width = '100%';
-  }
-
-  await new Promise(r => setTimeout(r, 600));
-
-  const overlay = document.getElementById('boot-overlay');
-  if (overlay) {
-    overlay.classList.add('boot-done');
-  }
-
-  await new Promise(r => setTimeout(r, 900));
-  if (overlay) {
-    overlay.style.display = 'none';
-  }
+function syncThemeButton() {
+  const dark = currentTheme() === 'dark';
+  const btn = $('#btn-theme');
+  btn.setAttribute('aria-pressed', String(dark));
+  btn.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
 }
 
-function updateClock() {
-  const el = document.getElementById('sidebar-time');
-  if (el) {
-    const now = new Date();
-    el.textContent = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-  }
+function toggleTheme() {
+  const next = currentTheme() === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('vulnix-theme', next); } catch {}
+  syncThemeButton();
 }
+
+$('#btn-theme').addEventListener('click', toggleTheme);
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncThemeButton);
+
+// ── Command palette (⌘K), loaded on first use ─────────────────────────────
+
+let paletteScript = null;
+function openPalette() {
+  if (!paletteScript) {
+    paletteScript = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = '/palette.js';
+      s.onload = resolve;
+      s.onerror = reject;
+      document.head.appendChild(s);
+    });
+  }
+  paletteScript.then(() => window.vulnixPalette.open()).catch(() => { paletteScript = null; });
+}
+
+$('#btn-palette').addEventListener('click', openPalette);
+document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    openPalette();
+  }
+});
+if (!/Mac|iPhone|iPad/.test(navigator.platform)) $('#palette-kbd').textContent = 'Ctrl K';
+
+// ── AI status ─────────────────────────────────────────────────────────────
 
 async function fetchAiStatus() {
   const chip = document.getElementById('ai-status-chip');
@@ -998,13 +827,13 @@ async function fetchAiStatus() {
     const status = await api('GET', '/ai/status');
     if (!status.enabled) {
       chip.classList.add('ai-off');
-      text.textContent = 'AI disabled — deterministic mode';
+      text.textContent = 'AI is off, so only deterministic mode runs';
     } else if (status.reachable) {
       chip.classList.add('ai-on');
-      text.textContent = `AI: ${status.provider} · ${status.model || `${status.models.length} models`}`;
+      text.textContent = `AI ready: ${status.provider} · ${status.model || plural(status.models.length, 'model')}`;
     } else {
       chip.classList.add('ai-off');
-      text.textContent = `AI unreachable (${status.provider})`;
+      text.textContent = `AI provider unreachable (${status.provider})`;
     }
   } catch {
     chip.classList.add('ai-off');
@@ -1012,27 +841,12 @@ async function fetchAiStatus() {
   }
 }
 
-async function init() {
-  // Load the dashboard behind the boot overlay. Navigating after the boot
-  // sequence overrode any sidebar click made while the overlay faded out.
-  navigateTo('dashboard');
-  await bootSequence();
-  MatrixRain.init();
-  ParticleNetwork.init();
-  setInterval(updateClock, 1000);
-  updateClock();
+function init() {
+  // Pages are swapped in place, so a reload should start at the top.
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+  syncThemeButton();
+  showPage('dashboard');
   fetchAiStatus();
-
-  const toggle = document.getElementById('matrix-toggle');
-  if (toggle) {
-    toggle.addEventListener('change', () => {
-      if (toggle.checked) {
-        MatrixRain.start();
-      } else {
-        MatrixRain.stop();
-      }
-    });
-  }
 }
 
 init();
